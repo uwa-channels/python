@@ -631,6 +631,37 @@ def test_late_start_keeps_both_ends_of_the_signal(rate):
     assert tail > 0.3, f"the burst at the end of the input is missing ({tail:.2f})"
 
 
+@pytest.mark.parametrize("tracked", [True, False])
+def test_final_interval_and_start_bounds(tracked):
+    c = drift_channel(1100, 1000, 20, 2, 0)
+    if not tracked:
+        del c["phi_hat"]
+    x = np.cos(2 * np.pi * 1100 * np.arange(80) / 4000)
+    ref = replay(x, 4000, [0], c, start=0)
+    assert np.linalg.norm(ref) > 1
+    np.testing.assert_allclose(replay(x, 4000, [0], c, start=979), ref, atol=1e-10)
+    with pytest.raises(ValueError, match="Start"):
+        replay(x, 4000, [0], c, start=980)
+    full = np.tile(x, 50)[:3996]
+    np.testing.assert_array_equal(
+        replay(full, 4000, [0], c), replay(full, 4000, [0], c, start=0)
+    )
+
+
+def test_receding_terminal_burst():
+    from scipy.signal import hilbert
+
+    rate = 0.25
+    c = drift_channel(1100, 1000, 40, 2, rate)
+    t = np.arange(3600) / 4000
+    x = np.exp(-0.5 * ((t - 0.89) / 0.002) ** 2) * np.cos(2 * np.pi * 1100 * t)
+    y = replay(x, 4000, [0], c, start=0)[:, 0]
+    ref = replay(np.pad(x, (0, 400)), 4000, [0], c, start=0)
+    peak = np.argmax(np.abs(hilbert(y))) / 4000
+    assert abs(peak - 0.89 / (1 - rate)) < 0.003
+    assert abs(np.sum(y**2) / np.sum(ref**2) - 1) < 0.01
+
+
 def test_output_length():
     """The output is T + L samples at fs_delay, plus room for the drift.
 
@@ -1298,5 +1329,44 @@ def test_f_resamp_checked(f_resamp):
         replay(np.random.randn(int(0.1 * 96e3)), 96e3, [0], channel, start=1000)
 
 
+@pytest.mark.parametrize("taps", [1, 3])
+def test_blocked_replay_matches_scalar_convolution(monkeypatch, taps):
+    """Linear tap trajectories have exact values between stored snapshots."""
+    from importlib import import_module
+
+    module = import_module("uwa_channels.replay")
+    monkeypatch.setattr(module, "_IR_BLOCK_BYTES", 16 * taps * 7)
+    fs, fc, start = 8000.0, 1300.0, 5
+    x = np.random.default_rng(8).normal(size=24)
+    initial = np.arange(1, 3 * taps + 1).reshape(3, taps) * (0.1 + 0.2j)
+    slope = initial[:, ::-1] * (0.03 - 0.01j)
+    h = initial + np.arange(30)[:, None, None] * 2 * slope
+    channel = {
+        "version": np.ones((1, 1)),
+        "params": {
+            key: np.array([[value]])
+            for key, value in dict(fc=fc, fs_delay=fs, fs_time=fs / 2).items()
+        },
+        "h_hat": {"real": h.real, "imag": h.imag},
+    }
+    receivers = [2, 0]
+    y = replay(x, fs, receivers, channel, start=start)
+    baseband = x * np.exp(-2j * np.pi * fc * np.arange(len(x)) / fs)
+    expected = np.zeros((len(x) + taps, len(receivers)))
+    for t in range(len(expected)):
+        for column, receiver in enumerate(receivers):
+            response = initial[receiver] + (start + t) * slope[receiver]
+            sample = sum(
+                response[k] * baseband[t - k]
+                for k in range(taps)
+                if 0 <= t - k < len(x)
+            )
+            expected[t, column] = 2 * (sample * np.exp(2j * np.pi * fc * t / fs)).real
+    np.testing.assert_allclose(y, expected, atol=1e-12)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+# [EOF]

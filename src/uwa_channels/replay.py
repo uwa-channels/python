@@ -1,7 +1,37 @@
+import h5py
 import numpy as np
 from scipy.interpolate import CubicSpline
 import scipy.signal as sg
 from fractions import Fraction
+
+# Bound the temporary complex interpolation grid independently of replay duration.
+_IR_BLOCK_BYTES = 4 * 1024 * 1024
+
+
+def _convolve_receiver(h_hat, receiver, channel_time, signal_time, windows):
+    if isinstance(h_hat, h5py.Dataset):
+        taps = h_hat[:, receiver, :]
+        taps = taps["real"] + 1j * taps["imag"]
+    else:
+        taps = h_hat["real"][:, receiver, :] + 1j * h_hat["imag"][:, receiver, :]
+    if len(channel_time) == 1:
+        return windows @ taps[0, ::-1]
+    # CubicSpline stores four complex coefficients per snapshot interval and tap.
+    complex_bytes = np.dtype(complex).itemsize
+    tap_count = taps.shape[1]
+    tap_step = max(1, _IR_BLOCK_BYTES // (4 * complex_bytes * len(channel_time)))
+    taps = taps[:, ::-1]
+    conv = np.zeros(len(windows), dtype=complex)
+    for first in range(0, tap_count, tap_step):
+        last = min(first + tap_step, tap_count)
+        spline = CubicSpline(channel_time, taps[:, first:last], extrapolate=False)
+        block_size = max(1, _IR_BLOCK_BYTES // (complex_bytes * (last - first)))
+        for start in range(0, len(conv), block_size):
+            block = slice(start, min(start + block_size, len(conv)))
+            ir = spline(np.minimum(signal_time[block], channel_time[-1]))
+            np.nan_to_num(ir, copy=False)
+            conv[block] += np.einsum("tl,tl->t", ir, windows[block, first:last])
+    return conv
 
 
 def replay(input, fs, array_index, channel, start=None):
@@ -83,6 +113,13 @@ def replay(input, fs, array_index, channel, start=None):
                        delay and lost the delay and phase between hydrophones.
                        The room at the end of the output covers the delay at
                        the time the last sample arrives.
+      - Dec.  6, 2026: The whole convolution must fit in the record: a
+                       `start` that does not allow it is an error, and a
+                       random one is drawn from those that do.  The last
+                       snapshot of h_hat is held through its interval.
+                       h_hat is read one hydrophone at a time and
+                       interpolated in blocks, so the memory in use does not
+                       grow with the length of the replay.
     """
 
     # Validate inputs
@@ -90,13 +127,12 @@ def replay(input, fs, array_index, channel, start=None):
     validate_inputs(input, fs, array_index, channel)
 
     # Unpacking variables
-    h_hat_real = np.array(channel["h_hat"]["real"])
-    h_hat_imag = np.array(channel["h_hat"]["imag"])
+    h_hat = channel["h_hat"]
+    snapshots, _, L = _tap_shape(h_hat)
     fs_delay = channel["params"]["fs_delay"][0, 0]
     fs_time = channel["params"]["fs_time"][0, 0]
     fc = channel["params"]["fc"][0, 0]
     M = len(array_index)
-    L = h_hat_real.shape[2]
 
     # Convert to baseband and resample the signal to fs_delay
     frac = Fraction(fs_delay / fs).limit_denominator()
@@ -104,10 +140,15 @@ def replay(input, fs, array_index, channel, start=None):
     baseband = sg.resample_poly(baseband, frac.numerator, frac.denominator)
     T = baseband.shape[0]
 
-    # Assign random start point in time
-    T_max = h_hat_real.shape[0] / fs_time * fs_delay * 1.0
+    ntc = T + L - 1
+    record_samples = int(np.ceil(snapshots * fs_delay / fs_time))
+    last_start = record_samples - ntc
+    if last_start < 0:
+        raise ValueError("The convolution exceeds the channel duration.")
     if start is None:
-        start = np.random.randint(low=0, high=T_max - T - L)
+        start = np.random.randint(last_start + 1)
+    elif not isinstance(start, (int, np.integer)) or not 0 <= start <= last_start:
+        raise ValueError(f"Start must be an integer from 0 to {last_start}.")
 
     # Room for the delay drift.  phi_hat is reinserted as it is, so a replay
     # from sample `start` gives what a replay from sample 0 gives when the
@@ -121,14 +162,15 @@ def replay(input, fs, array_index, channel, start=None):
     lead = 0
     buffer = 0
     if "phi_hat" in channel:
-        phi_all = np.array(channel["phi_hat"])
+        phi_hat = channel["phi_hat"]
         to_samples = fs_delay / (2 * np.pi * fc)
-        n_phi = phi_all.shape[0]
+        n_phi = phi_hat.shape[0]
 
         # The drift that counts is the one at the time the signal arrives,
         # lead samples before start, so lead is raised until it covers it.
         def arrival(n):
-            return phi_all[min(max(start - n, 0), n_phi - 1)].max() * to_samples
+            row = phi_hat[int(min(max(start - n, 0), n_phi - 1)), :]
+            return float(np.max(row)) * to_samples
 
         lead = int(np.ceil(arrival(0)))
         while arrival(lead) > lead:
@@ -140,9 +182,11 @@ def replay(input, fs, array_index, channel, start=None):
         # one sample more than the convolution, so only whole samples of delay
         # need room.
         def room(b):
-            window = np.clip(np.arange(T + L + b) + start - lead, 0, n_phi - 1)
-            delay = lead - phi_all[window][:, array_index].min() * to_samples
-            return int(np.floor(delay))
+            earliest = min(
+                _held(phi_hat, start - lead, T + L + b, receiver).min()
+                for receiver in array_index
+            )
+            return int(np.floor(lead - earliest * to_samples))
 
         buffer = max(0, room(0))
         while room(buffer) > buffer:
@@ -153,54 +197,30 @@ def replay(input, fs, array_index, channel, start=None):
     zero_pad = np.zeros((L - 1,))
     baseband = np.concatenate((zero_pad, baseband, zero_pad))
     output = np.zeros((n_out, M), dtype=complex)
-    channel_time = np.arange(h_hat_real.shape[0]) / fs_time
+    channel_time = np.arange(snapshots) / fs_time
     signal_time = np.arange(start, start + n_out) / fs_delay
 
     # Sliding windows of baseband: row t is baseband[t : t+L]. This does not
     # depend on the array element, so build it once outside the loop.
-    ntc = T + L - 1
     bw = np.lib.stride_tricks.sliding_window_view(baseband, L)[:ntc]  # (ntc, L)
 
-    for m in range(M):
-        # Disable extrapolation (fill out-of-domain samples with 0), matching
-        # interp1(..., 'spline', 0) in the MATLAB implementation.
-        ir_real = np.nan_to_num(
-            CubicSpline(
-                channel_time,
-                np.squeeze(h_hat_real[:, array_index[m], ::-1]),
-                extrapolate=False,
-            )(signal_time),
-            nan=0.0,
-        )
-        ir_imag = np.nan_to_num(
-            CubicSpline(
-                channel_time,
-                np.squeeze(h_hat_imag[:, array_index[m], ::-1]),
-                extrapolate=False,
-            )(signal_time),
-            nan=0.0,
-        )
-        ir = ir_real + 1j * ir_imag
-
-        # Time-varying convolution, all output samples at once:
-        # conv[t] = ir[t, :] @ baseband[t : t + L]
-        conv = np.einsum("tl,tl->t", ir[:ntc], bw)
-
+    for m, receiver in enumerate(array_index):
+        conv = _convolve_receiver(h_hat, receiver, channel_time, signal_time, bw)
         if "phi_hat" in channel:
             # Delay tracking: phase + delay re-insertion.  The output starts
             # ceil(lead q / p) samples of fs before the input, and the carrier
             # it is shifted up with starts there too, so that much phase comes
             # off.
-            phi_hat = phi_all[:, array_index[m]]
             n_fs = -(-lead * frac.denominator // frac.numerator)
-            output[:ntc, m] = conv * np.exp(
-                1j * (phi_hat[start : start + ntc] - 2 * np.pi * fc * n_fs / fs)
-            )
+            phase = _held(phi_hat, start, ntc, receiver) - 2 * np.pi * fc * n_fs / fs
+            output[:ntc, m] = conv * np.exp(1j * phase)
             # Output sample n is lead samples before signal_time[n], so the
             # drift is read that much earlier.  Outside phi_hat, hold its
             # first or last value.
-            idx = np.clip(np.arange(start, start + n_out) - lead, 0, n_phi - 1)
-            drift = phi_hat[idx] / (2 * np.pi * fc) - lead / fs_delay
+            drift = (
+                _held(phi_hat, start - lead, n_out, receiver) / (2 * np.pi * fc)
+                - lead / fs_delay
+            )
             # Disable extrapolation (fill out-of-domain samples with 0), matching
             # interp1(..., 'spline', 0) in the MATLAB implementation.
             interp = CubicSpline(signal_time, output[:, m], extrapolate=False)(
@@ -209,8 +229,8 @@ def replay(input, fs, array_index, channel, start=None):
             output[:, m] = np.nan_to_num(interp, nan=0.0)
         elif "theta_hat" in channel:
             # Phase tracking only: no delay interpolation
-            theta_hat = np.array(channel["theta_hat"])[:, array_index[m]]
-            output[:ntc, m] = conv * np.exp(1j * theta_hat[start : start + ntc])
+            theta_hat = channel["theta_hat"][start : start + ntc, receiver]
+            output[:ntc, m] = conv * np.exp(1j * theta_hat)
         else:
             # No tracking: pure convolution
             output[:ntc, m] = conv
@@ -252,22 +272,30 @@ def replay(input, fs, array_index, channel, start=None):
     return output
 
 
+def _held(phi_hat, first, count, receiver):
+    """phi_hat[first : first + count, receiver], holding its first or last
+    value outside the record.  Reads one contiguous slice, so phi_hat may be
+    an h5py dataset."""
+    n_phi = phi_hat.shape[0]
+    lo = int(min(max(first, 0), n_phi - 1))
+    hi = int(max(lo + 1, min(first + count, n_phi)))
+    segment = np.asarray(phi_hat[lo:hi, receiver])
+    return segment[np.clip(np.arange(first, first + count), lo, hi - 1) - lo]
+
+
+def _tap_shape(h_hat):
+    return h_hat.shape if hasattr(h_hat, "shape") else h_hat["real"].shape
+
+
 def validate_inputs(input, fs, array_index, channel):
     assert (
         channel["version"][0, 0] >= 1.0
     ), f"The minimum version of the channel matrix is 1.0, and you have {channel['version']:.1f}."
 
-    T = input.shape[0] / fs
-    T_max = channel["h_hat"]["real"].shape[0] / channel["params"]["fs_time"][0, 0]
-
-    assert (
-        T < T_max
-    ), f"Duration of the input signal, {T * 1e3:.2f}ms, should be no larger than {T_max * 1e3:.2f}ms."
-
     assert input.ndim == 1, "input must be a 1-D array."
 
     # Check the hydrophone indices
-    N = channel["h_hat"]["real"].shape[1]
+    N = _tap_shape(channel["h_hat"])[1]
     array_index = np.asarray(array_index)
     assert len(np.unique(array_index)) == len(
         array_index
