@@ -73,6 +73,16 @@ def replay(input, fs, array_index, channel, start=None):
                        scalar still applies to all of them.  Each column is
                        resampled by its own factor and the shorter ones are
                        zero-padded to the longest, as in the MATLAB toolbox.
+      - Dec.  2, 2026: phi_hat is reinserted as it is, and the output is a
+                       window on the result that starts a whole number of
+                       samples from `start`, where the hydrophone that leads
+                       arrives.  A replay from `start` now equals a replay
+                       from sample 0 of the input preceded by zeros.  The
+                       drift used to be taken relative to each hydrophone's
+                       own value at `start`, which shifted each by a different
+                       delay and lost the delay and phase between hydrophones.
+                       The room at the end of the output covers the delay at
+                       the time the last sample arrives.
     """
 
     # Validate inputs
@@ -99,16 +109,44 @@ def replay(input, fs, array_index, channel, start=None):
     if start is None:
         start = np.random.randint(low=0, high=T_max - T - L)
 
-    # Room for the delay drift.  phi_hat accumulates over the whole record, so
-    # the drift is taken relative to the starting sample: the output starts
-    # aligned with the input wherever in the channel it starts.  A negative
-    # drift delays the signal, so the output gets enough extra samples to hold
-    # the largest delay in the window.
+    # Room for the delay drift.  phi_hat is reinserted as it is, so a replay
+    # from sample `start` gives what a replay from sample 0 gives when the
+    # input is preceded by zeros.  phi_hat accumulates over the whole record,
+    # and late in it the drift advances or delays the signal by up to hundreds
+    # of samples, so the output is a window on that result.  It starts `lead`
+    # samples before `start` (after it, when lead is negative), where the
+    # hydrophone that leads arrives, among all the hydrophones in the file,
+    # and it has enough extra samples to hold the largest delay.  lead is a
+    # whole number, the same for every hydrophone.
+    lead = 0
     buffer = 0
     if "phi_hat" in channel:
-        phi_all = np.array(channel["phi_hat"])[:, array_index]
-        phi_window = phi_all[start : start + T + L] - phi_all[start]
-        buffer = max(0, int(np.ceil(-phi_window.min() / (2 * np.pi * fc) * fs_delay)))
+        phi_all = np.array(channel["phi_hat"])
+        to_samples = fs_delay / (2 * np.pi * fc)
+        n_phi = phi_all.shape[0]
+
+        # The drift that counts is the one at the time the signal arrives,
+        # lead samples before start, so lead is raised until it covers it.
+        def arrival(n):
+            return phi_all[min(max(start - n, 0), n_phi - 1)].max() * to_samples
+
+        lead = int(np.ceil(arrival(0)))
+        while arrival(lead) > lead:
+            lead += 1
+
+        # The same holds at the end: the delay that counts is the one at the
+        # time the last sample arrives, inside the room, so the room is raised
+        # until it covers the largest delay within it.  The output already has
+        # one sample more than the convolution, so only whole samples of delay
+        # need room.
+        def room(b):
+            window = np.clip(np.arange(T + L + b) + start - lead, 0, n_phi - 1)
+            delay = lead - phi_all[window][:, array_index].min() * to_samples
+            return int(np.floor(delay))
+
+        buffer = max(0, room(0))
+        while room(buffer) > buffer:
+            buffer = room(buffer)
     n_out = T + L + buffer
 
     # Convolution
@@ -149,12 +187,20 @@ def replay(input, fs, array_index, channel, start=None):
         conv = np.einsum("tl,tl->t", ir[:ntc], bw)
 
         if "phi_hat" in channel:
-            # Delay tracking: phase + delay re-insertion, relative to start
-            phi_hat = phi_all[:, m] - phi_all[start, m]
-            output[:ntc, m] = conv * np.exp(1j * phi_hat[start : start + ntc])
-            # Past the end of phi_hat, hold its last value.
-            idx = np.minimum(np.arange(start, start + n_out), phi_hat.shape[0] - 1)
-            drift = phi_hat[idx] / (2 * np.pi * fc)
+            # Delay tracking: phase + delay re-insertion.  The output starts
+            # ceil(lead q / p) samples of fs before the input, and the carrier
+            # it is shifted up with starts there too, so that much phase comes
+            # off.
+            phi_hat = phi_all[:, array_index[m]]
+            n_fs = -(-lead * frac.denominator // frac.numerator)
+            output[:ntc, m] = conv * np.exp(
+                1j * (phi_hat[start : start + ntc] - 2 * np.pi * fc * n_fs / fs)
+            )
+            # Output sample n is lead samples before signal_time[n], so the
+            # drift is read that much earlier.  Outside phi_hat, hold its
+            # first or last value.
+            idx = np.clip(np.arange(start, start + n_out) - lead, 0, n_phi - 1)
+            drift = phi_hat[idx] / (2 * np.pi * fc) - lead / fs_delay
             # Disable extrapolation (fill out-of-domain samples with 0), matching
             # interp1(..., 'spline', 0) in the MATLAB implementation.
             interp = CubicSpline(signal_time, output[:, m], extrapolate=False)(
@@ -169,8 +215,15 @@ def replay(input, fs, array_index, channel, start=None):
             # No tracking: pure convolution
             output[:ntc, m] = conv
 
-    # Resample to match the original sampling rate and upshift to fc
+    # Resample to match the original sampling rate and upshift to fc.  The
+    # window starts lead samples of fs_delay before the input, which is not
+    # always a whole number of samples of fs.  Zeros in front bring it to one,
+    # and the surplus is cut afterwards, so the output stays on the sampling
+    # grid of the input.
+    z = -lead % frac.numerator
+    output = np.concatenate((np.zeros((z, M)), output))
     output = sg.resample_poly(output, frac.denominator, frac.numerator)
+    output = output[z * frac.denominator // frac.numerator :]
     output = 2 * np.real(
         output * np.exp(2j * np.pi * fc * np.arange(len(output))[:, None] / fs)
     )

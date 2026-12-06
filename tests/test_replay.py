@@ -635,36 +635,267 @@ def test_output_length():
     """The output is T + L samples at fs_delay, plus room for the drift.
 
     T is the input length at fs_delay and L the number of taps.  With phi_hat,
-    the output also holds the largest delay the drift reaches in the replay
-    window, measured from the starting sample: with a delay growing at a
-    constant rate r that is ceil(r * (T + L - 1)) samples, and a shrinking
-    delay needs none, nor do theta_hat and no tracking.  The MATLAB toolbox
+    the output also holds the whole samples of delay the drift reaches in the
+    output window, counted from the start of that window.  The MATLAB toolbox
     returns the same length.
+
+    The window starts a whole number of samples from the start of the replay,
+    at or just before the arrival.  With a delay growing at a constant rate r,
+    the arrival is r * start = 2.5 samples late here, so the window starts 2
+    samples late, and the delay at its end is r * (start + 1 + T + L) samples,
+    2 of which the window has already taken.  A shrinking delay needs no room,
+    and neither do theta_hat and no tracking.
     """
-    fs, fc, fs_delay, L = 96e3, 13e3, 8e3, 64
+    fs, fc, fs_delay, L, start = 96e3, 13e3, 8e3, 64, 1250
     x = np.random.randn(int(0.5 * fs))
     T = int(np.ceil(x.size * fs_delay / fs))
     up = int(fs / fs_delay)
     rate = 2e-3
 
     channel = drift_channel(fc, fs_delay, 400, L, rate)
-    n = replay(x, fs, [0], channel, start=1000).shape[0]
+    n = replay(x, fs, [0], channel, start=start).shape[0]
     assert (
-        n == (T + L + int(np.ceil(rate * (T + L - 1)))) * up
+        n == (T + L + int(np.floor(rate * (start + 1 + T + L) - 2))) * up
     ), "phi_hat, growing delay"
 
     channel = drift_channel(fc, fs_delay, 400, L, -rate)
     assert (
-        replay(x, fs, [0], channel, start=1000).shape[0] == (T + L) * up
+        replay(x, fs, [0], channel, start=start).shape[0] == (T + L) * up
     ), "phi_hat, shrinking delay"
 
     channel["theta_hat"] = channel.pop("phi_hat")
-    assert replay(x, fs, [0], channel, start=1000).shape[0] == (T + L) * up, "theta_hat"
+    assert (
+        replay(x, fs, [0], channel, start=start).shape[0] == (T + L) * up
+    ), "theta_hat"
 
     del channel["theta_hat"]
     assert (
-        replay(x, fs, [0], channel, start=1000).shape[0] == (T + L) * up
+        replay(x, fs, [0], channel, start=start).shape[0] == (T + L) * up
     ), "no tracking"
+
+
+def test_start_equals_leading_zeros():
+    """A replay from a late start must equal one with zeros in front.
+
+    A replay from sample `start` must equal a replay from sample 0 of the same
+    input preceded by zeros, on every hydrophone, once both hydrophones are
+    moved by the same whole number of samples.  phi_hat is reinserted as it
+    is, and only the output window moves.  The delay of the first hydrophone
+    here shrinks by 4 ms per second, so 15 s in it leads the second, which
+    does not drift, by 60 ms, and by 0.24 ms less at the time it arrives than
+    at the time the replay starts.  A drift taken relative to its value at the
+    starting sample put the second hydrophone that 0.24 ms off.  fs is not a
+    multiple of fs_delay, so the window, which starts a whole number of
+    samples of fs_delay from the input, also has to land on the sampling grid
+    of the input.  The input has silence at both ends so that neither replay
+    cuts the ringing of the resampler.
+    """
+    fs, fc, fs_delay = 44.1e3, 13e3, 8e3
+    channel = drift_channel(fc, fs_delay, 400, 64, -4e-3)
+    for part in ("real", "imag"):
+        channel["h_hat"][part] = np.repeat(channel["h_hat"][part], 2, axis=1)
+    phi = channel["phi_hat"]
+    channel["phi_hat"] = np.hstack((phi, np.zeros_like(phi)))
+    start = int(15 * fs_delay)
+    quiet = np.zeros(int(0.01 * fs))
+    x = np.concatenate((quiet, np.random.randn(int(0.1 * fs)), quiet))
+
+    late = replay(x, fs, [0, 1], channel, start=start)
+    zeros = np.zeros(round(start * fs / fs_delay))
+    whole = replay(np.concatenate((zeros, x)), fs, [0, 1], channel, start=0)
+    whole = np.concatenate((whole, np.zeros_like(late)))
+    shift = np.argmax(sg.correlate(whole[:, 0], late[:, 0], mode="valid"))
+    for m in range(2):
+        same = whole[shift : shift + late.shape[0], m]
+        error = np.linalg.norm(late[:, m] - same) / np.linalg.norm(same)
+        assert error < 1e-6, f"hydrophone {m}: relative error {error:.1e}"
+
+
+MOTIONS = ["steady", "accelerating", "varying"]
+
+
+def drift_of(motion, rate, t):
+    """The delay drift [s] at the times ``t`` of a receiver whose delay
+    changes by ``rate`` seconds per second: steadily, from rest at a constant
+    acceleration that reaches that speed at 15 s, or steadily with a sway of
+    2.5 ms/s twice a second."""
+    if motion == "steady":
+        return rate * t
+    if motion == "accelerating":
+        return rate * t**2 / 30
+    return rate * t + 2e-4 * (1 - np.cos(4 * np.pi * t))
+
+
+@pytest.mark.parametrize("motion", MOTIONS)
+def test_start_equals_leading_zeros_on_array(motion):
+    """The same on a whole array, and on hydrophones replayed alone.
+
+    The same must hold on every hydrophone of an array in which each moves at
+    its own speed, and a hydrophone must come out the same whichever others
+    are replayed with it.  It must hold whether the speeds are steady, grow
+    from rest at a constant acceleration, or sway: phi_hat accumulates over
+    the record, and only a phase that is not a ramp shows whether replay
+    reads it at the right time.
+
+    The delays of the six hydrophones here change by -4 to 3 ms per second.
+    15 s in, the first leads by 60 ms and the second lags by 45 ms at a
+    steady or a swaying speed, and by half as much when the speeds grow from
+    rest.  The window starts where the first arrives and has room for the
+    second, so the replay with zeros in front must hold nothing outside it.
+    The delay of the second grows throughout, so both replays make room for
+    the same delay, the one at the time its last sample arrives, and must end
+    at the same sample.  Hydrophones 4 and 2 neither lead nor lag the most.
+    Replayed alone, and in that order, they must still take their window from
+    the whole array.
+    """
+    fs, fc, fs_delay = 44.1e3, 13e3, 8e3
+    rates = np.array([-4, 3, 0, -1, 2, -2.5]) * 1e-3
+    M = rates.size
+    channel = drift_channel(fc, fs_delay, 400, 64, 0)
+    for part in ("real", "imag"):
+        channel["h_hat"][part] = np.repeat(channel["h_hat"][part], M, axis=1)
+    t = np.arange(channel["phi_hat"].shape[0])[:, None] / fs_delay
+    channel["phi_hat"] = -2 * np.pi * fc * drift_of(motion, rates, t)
+    start = int(15 * fs_delay)
+    quiet = np.zeros(int(0.01 * fs))
+    x = np.concatenate((quiet, np.random.randn(int(0.1 * fs)), quiet))
+
+    late = replay(x, fs, np.arange(M), channel, start=start)
+    zeros = np.zeros(round(start * fs / fs_delay))
+    whole = replay(np.concatenate((zeros, x)), fs, np.arange(M), channel, start=0)
+    last = whole.shape[0]
+    whole = np.concatenate((whole, np.zeros_like(late)))
+    shift = np.argmax(sg.correlate(whole[:, 0], late[:, 0], mode="valid"))
+    assert shift + late.shape[0] == last, "the two replays end at different samples"
+    inside = slice(shift, shift + late.shape[0])
+    outside = np.delete(whole, inside, axis=0)
+    for m in range(M):
+        same = whole[inside, m]
+        error = np.linalg.norm(late[:, m] - same) / np.linalg.norm(same)
+        assert error < 1e-6, f"hydrophone {m}: relative error {error:.1e}"
+        left_out = np.linalg.norm(outside[:, m]) / np.linalg.norm(same)
+        assert left_out < 1e-6, f"hydrophone {m}: {left_out:.1e} outside the window"
+
+    pick = [4, 2]
+    alone = replay(x, fs, pick, channel, start=start)
+    n = alone.shape[0]
+    assert n < late.shape[0], "hydrophones 4 and 2 need less room than the array"
+    error = np.linalg.norm(alone - late[:n][:, pick]) / np.linalg.norm(alone)
+    assert error < 1e-6, f"replayed alone: relative error {error:.1e}"
+
+
+@pytest.mark.parametrize("motion", MOTIONS)
+@pytest.mark.parametrize("tracking", ["phi_hat", "theta_hat"])
+def test_matches_the_format_equations(tracking, motion):
+    """Late in a record, the output is what the format's equations give.
+
+    Every sample of the phase and every snapshot of h_hat must be taken at
+    its own instant: phi_hat[n] or theta_hat[n] at n / fs_delay, h_hat[i] at
+    i / fs_time, and the first sample of the input at start / fs_delay.
+
+    The input is three tones under a smooth window and the channel is one tap
+    whose gain turns at 0.3 Hz, so the equations have a closed form.  The
+    receiver closes at 4.5 m/s, then recedes at 3 m/s: steadily, from rest at
+    a constant acceleration, or with a sway.  With phi_hat the output may
+    start a whole number of samples from the input, and it must hold the
+    whole signal.  With theta_hat it starts with the input.
+
+    The resampling filters ripple by 0.2 % in the band, which limits the
+    match.  A phase taken one sample late differs by 1.5 % or more at these
+    speeds, and h_hat taken one snapshot late by 9 %.
+    """
+    fs, fc, fs_delay, fs_time, L = 44.1e3, 13e3, 8e3, 20.0, 64
+    start = int(15 * fs_delay)
+    t_start = start / fs_delay
+    T_x = 0.1
+
+    def gain(t):
+        return np.exp(2j * np.pi * 0.3 * t)
+
+    def u(s):
+        tones = (
+            np.exp(-2j * np.pi * 310 * s)
+            + 0.7j * np.exp(2j * np.pi * 90 * s)
+            - 0.5 * np.exp(2j * np.pi * 420 * s)
+        )
+        return ((s > 0) & (s < T_x)) * np.sin(np.pi * s / T_x) ** 2 * tones
+
+    s = np.arange(int(T_x * fs)) / fs
+    x = np.real(u(s) * np.exp(2j * np.pi * fc * s))
+
+    for rate in (-3e-3, 2e-3):
+        channel = drift_channel(fc, fs_delay, 400, L, 0)
+        t = np.arange(channel.pop("phi_hat").shape[0]) / fs_delay
+        channel[tracking] = (-2 * np.pi * fc * drift_of(motion, rate, t))[:, None]
+        g = gain(np.arange(400) / fs_time)
+        channel["h_hat"]["real"][:, 0, L // 2] = g.real
+        channel["h_hat"]["imag"][:, 0, L // 2] = g.imag
+
+        y = replay(x, fs, [0], channel, start=start)[:, 0]
+
+        # The equations, at the times s from the first input sample, on the
+        # sampling grid of the input.
+        margin = int(0.1 * fs)
+        s = np.arange(-margin, y.size + margin + 1) / fs
+        shifted = s
+        if tracking == "phi_hat":
+            shifted = s - drift_of(motion, rate, t_start + s)
+        expected = np.real(
+            gain(t_start + shifted)
+            * u(shifted - L // 2 / fs_delay)
+            * np.exp(2j * np.pi * fc * (s - drift_of(motion, rate, t_start + shifted)))
+        )
+
+        shift = np.argmax(sg.correlate(expected, y, mode="valid"))
+        inside = slice(shift, shift + y.size)
+        same = expected[inside]
+        label = f"{tracking}, {motion}, {rate * 1e3:+g} ms/s"
+        error = np.linalg.norm(y - same) / np.linalg.norm(same)
+        assert error < 5e-3, f"{label}: relative error {error:.1e}"
+        left_out = np.linalg.norm(np.delete(expected, inside)) / np.linalg.norm(same)
+        assert left_out < 5e-3, f"{label}: {left_out:.1e} outside the output"
+        if tracking == "theta_hat":
+            assert shift == margin, f"{label}: the output does not start with the input"
+
+
+@pytest.mark.parametrize("start", [0, int(15 * 8e3)], ids=["early", "late"])
+def test_delay_and_phase_between_hydrophones(start):
+    """replay must keep the delay and the phase between hydrophones, at any start.
+
+    A constant in phi_hat is a time shift of the output by constant/(2 pi fc).
+    The two hydrophones here share one tap and one drift, but the phi_hat of
+    the second is larger by 2 pi fc tau, so its output leads the first by tau,
+    1 ms and 1 rad of the carrier.  replay takes the drift relative to the
+    starting sample; with one reference per hydrophone it removed the
+    constant, and with it the delay and the phase between the two.  The
+    reference is taken over every hydrophone in the file, so the first
+    hydrophone replayed alone lags the second in the same way.  The drift
+    lowers the tone to fc (1 - rate), which is the frequency that sets the
+    phase.
+    """
+    fs, fc, fs_delay, rate = 96e3, 13e3, 8e3, 2e-3
+    tau = 1e-3 + 1 / (2 * np.pi * fc)
+    phase = np.angle(np.exp(2j * np.pi * fc * (1 - rate) * tau))
+    channel = drift_channel(fc, fs_delay, 400, 64, rate)
+    for part in ("real", "imag"):
+        channel["h_hat"][part] = np.repeat(channel["h_hat"][part], 2, axis=1)
+    phi = channel["phi_hat"]
+    channel["phi_hat"] = np.hstack((phi, phi + 2 * np.pi * fc * tau))
+    x = np.cos(2 * np.pi * fc * np.arange(int(0.1 * fs)) / fs)
+
+    both = sg.hilbert(replay(x, fs, [0, 1], channel, start=start), axis=0)
+    alone = sg.hilbert(replay(x, fs, [0], channel, start=start)[:, 0])
+    n = min(both.shape[0], alone.shape[0])
+
+    r = sg.correlate(np.abs(both[:, 0]), np.abs(both[:, 1]))
+    lag = np.argmax(r) - (both.shape[0] - 1)
+    assert abs(lag - tau * fs) <= 2, "the delay between the hydrophones is lost"
+    assert (
+        abs(np.angle(np.vdot(both[:, 0], both[:, 1])) - phase) < 0.02
+    ), "the phase between the hydrophones is lost"
+    assert (
+        abs(np.angle(np.vdot(alone[:n], both[:n, 1])) - phase) < 0.02
+    ), "a hydrophone replayed alone is shifted against the array"
 
 
 def test_random_start_stays_in_range():
