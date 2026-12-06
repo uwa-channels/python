@@ -858,6 +858,72 @@ def test_matches_the_format_equations(tracking, motion):
             assert shift == margin, f"{label}: the output does not start with the input"
 
 
+@pytest.mark.parametrize("motion", MOTIONS)
+@pytest.mark.parametrize("tracking", ["phi_hat", "theta_hat"])
+def test_phase_follows_the_format_equations(tracking, motion):
+    """Through a long signal, the phase stays within a milliradian of the
+    phase that the format's equations give.
+
+    test_matches_the_format_equations compares waveforms, and the ripple of
+    the resampling filters limits it to 0.5 %.  The phase of a tone does not
+    see that ripple, so it shows an index that is off by one where the
+    waveform does not.  A 2 s tone at the carrier goes through one tap whose
+    gain turns at 0.3 Hz, 15 s into the record, while the receiver closes at
+    4.5 m/s: steadily, from rest at a constant acceleration, or with a sway.
+    The phase is compared where the tone is at full amplitude.
+
+    The phase stays within 0.3 mrad.  A phase read one sample late is off by
+    6.8 mrad for each m/s of speed, 5 mrad or more here, and h_hat read one
+    snapshot late by 94 mrad.
+    """
+    fs, fc, fs_delay, fs_time, L, rate = 44.1e3, 13e3, 8e3, 20.0, 64, -3e-3
+    start = int(15 * fs_delay)
+    t_start = start / fs_delay
+    tau0 = L // 2 / fs_delay
+    T_x = 2.0
+
+    def gain(t):
+        return np.exp(2j * np.pi * 0.3 * t)
+
+    def u(s):
+        return np.sin(np.pi / 2 * np.clip(np.minimum(s, T_x - s) / 0.05, 0, 1)) ** 2
+
+    s = np.arange(int(T_x * fs)) / fs
+    x = u(s) * np.cos(2 * np.pi * fc * s)
+
+    channel = drift_channel(fc, fs_delay, 400, L, 0)
+    t = np.arange(channel.pop("phi_hat").shape[0]) / fs_delay
+    channel[tracking] = (-2 * np.pi * fc * drift_of(motion, rate, t))[:, None]
+    g = gain(np.arange(400) / fs_time)
+    channel["h_hat"]["real"][:, 0, L // 2] = g.real
+    channel["h_hat"]["imag"][:, 0, L // 2] = g.imag
+
+    y = replay(x, fs, [0], channel, start=start)[:, 0]
+
+    # The equations, at the times s from the first input sample, on the
+    # sampling grid of the input.
+    margin = int(0.1 * fs)
+    s = np.arange(-margin, y.size + margin + 1) / fs
+    shifted = s
+    if tracking == "phi_hat":
+        shifted = s - drift_of(motion, rate, t_start + s)
+    expected = (
+        gain(t_start + shifted)
+        * u(shifted - tau0)
+        * np.exp(2j * np.pi * fc * (s - drift_of(motion, rate, t_start + shifted)))
+    )
+
+    shift = np.argmax(sg.correlate(expected.real, y, mode="valid"))
+    inside = slice(shift, shift + y.size)
+    turn = np.angle(sg.hilbert(y) * np.conj(expected[inside]))
+    # Away from the ramps of the tone and the ends of the output.
+    at = shifted[inside] - tau0
+    flat = (u(at - 0.1) == 1) & (u(at + 0.1) == 1)
+    assert flat.sum() > 1.5 * fs, "the tone at full amplitude is not in the output"
+    worst = np.abs(turn[flat]).max()
+    assert worst < 1e-3, f"{tracking}, {motion}: the phase is {worst * 1e3:.2f} mrad off"
+
+
 @pytest.mark.parametrize("start", [0, int(15 * 8e3)], ids=["early", "late"])
 def test_delay_and_phase_between_hydrophones(start):
     """replay must keep the delay and the phase between hydrophones, at any start.

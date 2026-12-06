@@ -24,6 +24,9 @@ test:
 * the delay profile has the right shape.  The measured power-delay profile is
   compared, in dB over the taps within 25 dB of the peak, against the profile
   computed from ``h_hat`` over the snapshots the probe spans.
+* a replay from a late start is the replay from the first sample with zeros
+  in front, on every hydrophone, when each hydrophone is given a motion of its
+  own on top of the measured ``phi_hat``.
 * the noise has the spatial covariance ``beta`` prescribes, and matches it far
   better than it matches the transposed convention -- the shape of the bug that
   prompted this suite, tested here on the shipped coefficients rather than on a
@@ -35,6 +38,7 @@ License: MIT
 
 Revision history:
   - Sep. 15, 2026: Initial release.
+  - Dec.  6, 2026: Added test_late_start_equals_leading_zeros_on_the_released_channel.
 """
 
 from fractions import Fraction
@@ -677,6 +681,78 @@ def test_quick_start_runs_on_the_released_files(channel, noise, replayed):
     expected = 10 * np.log10(np.var(r - scale * w, axis=0) / np.var(scale * w, axis=0))
     assert np.allclose(snr, expected, atol=0.1)
     print(f"  SNR at {scale:g} x noise: {np.round(snr, 1)} dB")
+
+
+# ---------------------------------------------------------------------------
+# A late start against zeros in front
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("motion", ["steady", "accelerating", "varying"])
+def test_late_start_equals_leading_zeros_on_the_released_channel(channel, motion):
+    """A packet replayed from 4 s into the channel is the packet replayed from
+    the first sample behind 4 s of zeros.
+
+    The measured ``phi_hat`` changes little in the time the lead of the array
+    takes, so on its own it does not show whether ``replay`` reads the drift
+    at the time the signal arrives.  Each hydrophone therefore gets a motion
+    of its own on top: a delay that ends the record between -4 and 4 ms per
+    second times its length away, reached steadily, from rest at a constant
+    acceleration, or steadily with a sway twice a second.
+
+    The two replays must then agree on every hydrophone once the late one is
+    moved by one whole number of samples, found on the first hydrophone and
+    used for all of them.  The sampling rate of the packet is not a multiple
+    of ``fs_delay``, so the output window also has to land on the sampling
+    grid of the input.
+    """
+    if "phi_hat" not in channel:
+        pytest.skip("the channel has no phi_hat")
+    fs_delay, _, fc = channel_params(channel)
+    fs, t_start, rate = 48e3, 4.0, 4e-3
+
+    phi = np.array(channel["phi_hat"])
+    N, M = phi.shape
+    t = np.arange(N) / fs_delay
+    ramp = np.arange(N) / (N - 1)
+    # The phase each hydrophone ends at, in a mixed order.
+    ends = 2 * np.pi * fc * rate * t[-1] * np.linspace(-1, 1, M)
+    ends = np.random.default_rng(2).permutation(ends)
+    if motion == "steady":
+        added = np.outer(ramp, ends)
+    elif motion == "accelerating":
+        added = np.outer(ramp**2, ends)
+    else:
+        m = np.arange(1, M + 1)
+        sway = np.cos(4 * np.pi * t[:, None] + m) - np.cos(m)
+        added = np.outer(ramp, ends) + 2 * np.pi * fc * 2e-4 * sway
+    moved = {key: channel[key] for key in channel.keys()}
+    moved["phi_hat"] = phi + added
+
+    # The packet: 0.3 s of noise 4 kHz wide at the carrier, with 5 ms ramps
+    # at its ends and 10 ms of silence around it, so that neither replay cuts
+    # the ringing of the resampler.
+    n = int(0.3 * fs)
+    sos = sg.butter(6, [fc - 2e3, fc + 2e3], btype="bandpass", fs=fs, output="sos")
+    packet = sg.sosfiltfilt(sos, np.random.default_rng(1).standard_normal(n))
+    packet *= sg.windows.tukey(n, 2 * 0.005 / 0.3)
+    quiet = np.zeros(int(0.01 * fs))
+    x = np.concatenate((quiet, packet, quiet))
+
+    start = int(round(t_start * fs_delay))
+    front = np.zeros(int(round(t_start * fs)))
+    late = replay(x, fs, ARRAY_INDEX, moved, start=start)
+    whole = replay(np.concatenate((front, x)), fs, ARRAY_INDEX, moved, start=0)
+    whole = np.concatenate((whole, np.zeros_like(late)))
+
+    r = sg.correlate(whole[:, 0], late[:, 0], mode="valid")
+    shift = int(np.argmax(r))
+    same = whole[shift : shift + len(late)]
+    error = np.linalg.norm(late - same, axis=0) / np.linalg.norm(same, axis=0)
+    assert np.all(error < 1e-5), (
+        f"{motion}: a late start differs from zeros in front by "
+        f"{np.round(20 * np.log10(error))} dB on hydrophones {ARRAY_INDEX}"
+    )
 
 
 # [EOF]
