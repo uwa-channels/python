@@ -16,6 +16,8 @@ License: MIT
 
 Revision history:
   - Sep. 15, 2026: Initial release.
+  - Dec.  6, 2026: Added the receiver bounds of noisegen in both formats
+                   and beta with as many coefficients as hydrophones.
 """
 
 import numpy as np
@@ -200,9 +202,9 @@ def test_replay_accepts_a_v5_channel(channel_pair):
     v5, v73, _, _ = channel_pair
     x = np.random.default_rng(3).standard_normal(1000)  # 0.5 s of a 4 s channel
 
-    y5 = replay(x, FS_DELAY, [0, 1], load_channel(v5), start=5)
+    y5 = replay(x, FS_DELAY, [2, 0], load_channel(v5), start=5)
     ch73 = load_channel(v73)
-    y73 = replay(x, FS_DELAY, [0, 1], ch73, start=5)
+    y73 = replay(x, FS_DELAY, [2, 0], ch73, start=5)
     ch73.close()
 
     assert y5.shape == y73.shape
@@ -255,6 +257,34 @@ def test_both_flavours_give_the_same_covariance(noise_pair):
     np.random.seed(23)
     b = noisegen((2**16, M), FS_NOISE, list(range(M)), load_noise(v73))
     assert np.allclose(a, b)
+
+
+def test_noise_receiver_bounds_in_both_formats(noise_pair):
+    v5, v73, _ = noise_pair
+    with load_noise(v73) as hdf:
+        for noise in (hdf, load_noise(v5)):
+            assert noisegen((20, 1), FS_NOISE, [M - 1], noise).shape == (20, 1)
+            for index in (-1, M):
+                with pytest.raises(ValueError, match="array_index"):
+                    noisegen((20, 1), FS_NOISE, [index], noise)
+
+
+def test_cubic_hdf5_noise_preserves_coefficient_axes(tmp_path):
+    beta = _noise_arrays()[:, :, :M]
+    noise = {
+        "Fs": np.array([[FS_NOISE]]),
+        "alpha": np.array([[2.0]]),
+        "version": np.ones((1, 1)),
+        "beta": beta,
+    }
+    with h5py.File(tmp_path / "cubic.mat", "w") as hdf:
+        for name, value in noise.items():
+            hdf[name] = value.T
+        np.random.seed(19)
+        expected = noisegen((256, 1), FS_NOISE, [M - 1], noise)
+        np.random.seed(19)
+        actual = noisegen((256, 1), FS_NOISE, [M - 1], hdf)
+    np.testing.assert_allclose(actual, expected)
 
 
 # [EOF]

@@ -1,3 +1,4 @@
+import h5py
 import numpy as np
 import scipy.signal as sg
 from fractions import Fraction
@@ -69,21 +70,32 @@ def noisegen(input_shape, fs, array_index=(0,), noise=None):
                        the powers of all M channels sum to M but differ
                        between channels.  The pink noise has unit power on
                        every channel.
+      - Dec.  6, 2026: beta read with h5py is transposed whatever its shape;
+                       a file with as many coefficients as hydrophones was
+                       left with its axes reversed.  A negative array_index
+                       is an error.
     """
 
     if noise is None:
         w = _noise_pink(input_shape, fs)
     else:
         array_index = list(array_index)
-        _validate_inputs(input_shape, noise, array_index)
+        stored = noise["beta"]
+        beta = np.asarray(stored)
+        # HDF5 reverses all MATLAB axes, even for a cubic coefficient tensor.
+        if isinstance(stored, h5py.Dataset) or (
+            beta.ndim == 3 and beta.shape[0] != beta.shape[1]
+        ):
+            beta = beta.T
+        _validate_inputs(input_shape, noise, array_index, beta.shape[0])
 
         Fs = float(noise["Fs"][0, 0])
-        w = _noise_mixing(input_shape, fs, Fs, noise, array_index)
+        w = _noise_mixing(input_shape, fs, Fs, noise, array_index, beta)
 
     return w
 
 
-def _validate_inputs(input_shape, noise, array_index):
+def _validate_inputs(input_shape, noise, array_index, M):
     version = float(np.asarray(noise["version"]).ravel()[0])
     if version < 1.0:
         raise ValueError(
@@ -96,7 +108,8 @@ def _validate_inputs(input_shape, noise, array_index):
             f"input_shape[1] ({input_shape[1]}) must equal "
             f"len(array_index) ({len(array_index)})."
         )
-    M = np.asarray(noise["beta"]).shape[0]
+    if min(array_index) < 0:
+        raise ValueError("array_index must be non-negative.")
     if max(array_index) >= M:
         raise ValueError(
             f"max(array_index) ({max(array_index)}) must be less than " f"M ({M})."
@@ -125,7 +138,7 @@ def _noise_pink(input_shape, fs):
     return w
 
 
-def _noise_mixing(input_shape, fs, Fs, noise, array_index):
+def _noise_mixing(input_shape, fs, Fs, noise, array_index, beta):
     """Mixing-coefficient noise (Gaussian or impulsive).
 
     Time-domain mixing:
@@ -142,18 +155,6 @@ def _noise_mixing(input_shape, fs, Fs, noise, array_index):
     powers of its channels.
     """
     alpha = float(noise["alpha"][0, 0])
-    beta = np.asarray(noise["beta"])
-
-    # Ensure shape is (M, M, K).  h5py reports a MATLAB [M, M, K] array with
-    # every axis reversed, i.e. as (K, M, M) with A[k, j, i] = beta_ij(k), so
-    # the inverse is (2, 1, 0).  It is not (1, 2, 0): that leaves beta
-    # transposed in (i, j), so the mixing computes sum_j beta_ji(k) eta_j
-    # instead of sum_j beta_ij(k) eta_j.  beta is not symmetric in (i, j) --
-    # for blue_noise the two differ by 55% of the peak coefficient -- so the
-    # spatial covariance of the generated noise comes out wrong.
-    if beta.ndim == 3 and beta.shape[0] != beta.shape[1]:
-        beta = np.transpose(beta, (2, 1, 0))
-
     frac = Fraction(fs / Fs).limit_denominator()
     signal_size = list(input_shape)
     signal_size[0] = int(np.ceil(signal_size[0] / fs * Fs))
