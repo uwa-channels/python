@@ -425,6 +425,54 @@ def test_f_resamp_ramp_rate():
     )
 
 
+@pytest.mark.parametrize("f", [1.01, 0.99])
+def test_phi_hat_ramp_equals_f_resamp(f):
+    """The ramp phi_hat = 2 pi fc (1 - f) t unpacks as f_resamp = f does.
+
+    The time axis of unpack is the clock of the receiver.  What the file holds
+    at s arrives at t = f s, so the snapshot at t takes h_hat at t/f, and its
+    phase is 2 pi fc (1/f - 1) t.  The taps rotate at ``nu`` Hz on the clock
+    of h_hat to mark that instant: the sum over the delay axis, which the
+    delay drift does not change, must rotate as exp(j 2 pi nu t/f) and the
+    ramp together.
+
+    With phi_hat and h_hat read at the time of the snapshot, the two channels
+    drift apart by |1 - f| of the drift, about one sample of delay in 0.6 s
+    here, and the taps rotate at nu instead of nu/f, 0.5 rad after 4 s.
+    """
+    fc, fs_delay, fs_time, fs_out = 15e3, 16e3, 100.0, 160.0
+    n_time, nu = 500, 2
+    taps = np.zeros(128, dtype=complex)
+    taps[[21, 40, 63]] = [1, 0.5 - 0.2j, 0.25 + 0.1j]
+
+    channel = static_channel(taps, n_time, fc, fs_delay, fs_time)
+    h = taps * np.exp(2j * np.pi * nu * np.arange(n_time) / fs_time)[:, None, None]
+    channel["h_hat"] = {"real": h.real, "imag": h.imag}
+    t_phi = np.arange(int(np.ceil(n_time * fs_delay / fs_time))) / fs_delay
+
+    bulk = dict(channel, f_resamp=np.array([[f]]))
+    ramp = dict(channel, phi_hat=(2 * np.pi * fc * (1 - f) * t_phi)[:, None])
+    # Room for a drift of 1 % of 5 s, 800 samples, on either side.
+    u_f = unpack(fs_out, [0], bulk, 7, 7)[:, 0, :]
+    u_phi = unpack(fs_out, [0], ramp, 7, 7)[:, 0, :]
+
+    # Leave out the transients of resample, 0.2 s at both ends of the record,
+    # which the receiver has at t = f s.
+    t = np.arange(u_f.shape[1]) / fs_out
+    keep = (t / f > 0.2) & (t / f < t[-1] - 0.2)
+
+    err = np.linalg.norm(u_phi[:, keep] - u_f[:, keep]) / np.linalg.norm(u_f[:, keep])
+    assert err < 1e-9, f"f = {f:g}: the ramp of phi_hat unpacks {err:.1e} from f_resamp"
+
+    g = u_f[:, keep].sum(axis=0) / taps.sum()
+    predicted = 2 * np.pi * (nu / f + fc * (1 / f - 1)) * t[keep]
+    residual = np.abs(np.angle(g * np.exp(-1j * predicted))).max()
+    assert residual < 1e-3, (
+        f"f = {f:g}: the snapshot at t does not hold h_hat at t/f; "
+        f"its phase is {residual:.1e} rad off"
+    )
+
+
 def test_phi_hat_takes_precedence_over_theta_hat():
     """A channel carrying both phi_hat and theta_hat unpacks as with phi_hat alone.
 

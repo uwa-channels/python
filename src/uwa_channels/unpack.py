@@ -22,6 +22,14 @@ def unpack(fs, array_index, channel, buffer_left=None, buffer_right=None):
         hydrophone; a vector holds one factor per hydrophone in the file
         and is indexed by array_index.
 
+    The time axis of the output is the clock of the receiver, as in replay.
+    What the file holds at the instant s arrives at t = f_resamp * (s -
+    phi_hat(s) / (2*pi*fc)), so the snapshot at t takes h_hat, phi_hat and
+    theta_hat at that s, and its drift is s - t.  A ramp phi_hat(s) =
+    2*pi*fc*(1 - f)*s therefore unpacks as f_resamp = f does.  Before the
+    first instant of the file arrives and after the last one, the tracked
+    phase and h_hat stay as they are there.
+
     Parameters:
     -----------
     fs : float
@@ -79,6 +87,11 @@ def unpack(fs, array_index, channel, buffer_left=None, buffer_right=None):
                        before unpacking, as in the MATLAB toolbox.
       - Nov.  4, 2026: The buffers default to the room the delay drift needs,
                        instead of 0.1 each, and None asks for that default.
+      - Dec.  9, 2026: The time axis of the output is the clock of the
+                       receiver.  phi_hat, theta_hat and h_hat were read at
+                       the time of the output snapshot, which is their own
+                       clock only to first order in the Doppler factor, so a
+                       ramp of phi_hat did not unpack as f_resamp does.
     """
 
     array_index = np.atleast_1d(array_index)
@@ -94,33 +107,48 @@ def unpack(fs, array_index, channel, buffer_left=None, buffer_right=None):
     T, M, K = h_hat.shape
 
     N_phi = int(np.ceil(T * fs_delay / fs_time))
-    phase_all = np.zeros((N_phi, len(array_index)))
-    phase_drift = np.zeros((N_phi, len(array_index)))
+    # Sample n of the trajectory is at n / fs_delay.
+    t_orig = np.arange(N_phi) / fs_delay
+
+    # One factor per hydrophone in the file, or one for all of them.
+    f_resamp = np.ones(1)
+    if "f_resamp" in channel:
+        f_resamp = np.ravel(np.asarray(channel["f_resamp"], dtype=float))
+        if f_resamp.size > 1:
+            f_resamp = f_resamp[array_index]
 
     # phi_hat is the whole tracked phase (est.m saves its one trajectory as
     # phi_hat with delay tracking and as theta_hat without), so it takes
     # precedence over theta_hat, as in replay.  theta_hat adds no drift.
-    if "phi_hat" in channel:
-        phase_all += np.array(channel["phi_hat"])[:, array_index]
-        phase_drift += np.array(channel["phi_hat"])[:, array_index]
+    delay_tracking = "phi_hat" in channel
+    if delay_tracking:
+        tracked = np.array(channel["phi_hat"], dtype=float)[:, array_index]
     elif "theta_hat" in channel:
-        phase_all += np.array(channel["theta_hat"])[:, array_index]
+        tracked = np.array(channel["theta_hat"], dtype=float)[:, array_index]
+    else:
+        tracked = np.zeros((N_phi, M))
 
-    if "f_resamp" in channel:
-        # One factor per hydrophone in the file, or one for all of them.
-        f_resamp = np.ravel(np.asarray(channel["f_resamp"], dtype=float))
-        if f_resamp.size > 1:
-            f_resamp = f_resamp[array_index]
-        f_resamp_phase = (
-            (1 / f_resamp[None, :] - 1)
-            * 2
-            * np.pi
-            * fc
-            * np.arange(N_phi)[:, None]
-            / fs_delay
-        )
-        phase_all += f_resamp_phase
-        phase_drift += f_resamp_phase
+    # The tracked phase is on the clock of the file.  What the file holds at
+    # t_orig arrives at f_resamp * arrive, so reading the phase at t_orig /
+    # f_resamp on the axis arrive puts it on the clock of the receiver.  The
+    # phase stays as it is before the first arrival and after the last one.
+    if delay_tracking or np.any(f_resamp != 1):
+        for m in range(M):
+            arrive = t_orig - delay_tracking * tracked[:, m] / (2 * np.pi * fc)
+            at = np.clip(t_orig / f_resamp[min(m, f_resamp.size - 1)], *arrive[[0, -1]])
+            tracked[:, m] = PchipInterpolator(arrive, tracked[:, m])(at)
+
+    # The ramp starts at zero, at the first sample of the trajectory.
+    f_resamp_phase = (
+        (1 / f_resamp[None, :] - 1)
+        * 2
+        * np.pi
+        * fc
+        * np.arange(N_phi)[:, None]
+        / fs_delay
+    )
+    phase_all = tracked + f_resamp_phase
+    phase_drift = delay_tracking * tracked + f_resamp_phase
 
     ## Allocate buffer
     # By default, room for the drift: a tap at delay tau moves to tau - drift, so
@@ -154,14 +182,24 @@ def unpack(fs, array_index, channel, buffer_left=None, buffer_right=None):
         dtype=complex,
     )
 
-    t_orig = np.arange(N_phi) / fs_delay
-
     for m in range(M):
         h_hat_m = np.squeeze(h_hat[:, m, :])
         h_resampled = sg.resample_poly(
             h_hat_m, frac_1.numerator, frac_1.denominator, axis=0
         )
         t_new = np.arange(h_resampled.shape[0]) / fs
+
+        if has_drift:
+            drift_resampled = PchipInterpolator(
+                t_orig, phase_drift[:, m], extrapolate=True
+            )(t_new)
+            drift = drift_resampled / (2 * np.pi * fc)
+            if t_new.size > 1:
+                # What the receiver has at t_new, h_hat holds at t_new + drift
+                # on its own clock.  Outside the record the nearest snapshot
+                # stays.
+                held = np.clip(t_new + drift, 0, t_new[-1])
+                h_resampled = CubicSpline(t_new, h_resampled)(held)
 
         if has_phase:
             phase_resampled = PchipInterpolator(
@@ -170,10 +208,6 @@ def unpack(fs, array_index, channel, buffer_left=None, buffer_right=None):
             h_resampled = h_resampled * np.exp(1j * phase_resampled)[:, None]
 
         if has_drift:
-            drift_resampled = PchipInterpolator(
-                t_orig, phase_drift[:, m], extrapolate=True
-            )(t_new)
-            drift = drift_resampled / (2 * np.pi * fc)
             for t in range(h_resampled.shape[0]):
                 cs_re = CubicSpline(
                     delays, np.real(h_resampled[t, :]), extrapolate=False
