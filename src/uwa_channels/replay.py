@@ -44,7 +44,8 @@ def replay(input, fs, array_index, channel, start=None):
         via exp(+j*theta_hat). No delay interpolation is performed.
       phi_hat (delay tracking):
         h_hat is static. Both phase and delay drift are re-inserted.
-        Delay drift: drift = phi_hat / (2*pi*fc).
+        Sample n arrives at t[n] - phi_hat[n] / (2*pi*fc), where est.m read
+        it, and the uniform grid is read from there by spline interpolation.
       No tracking:
         Pure convolution with h_hat. Only valid for static channels.
 
@@ -120,6 +121,16 @@ def replay(input, fs, array_index, channel, start=None):
                        h_hat is read one hydrophone at a time and
                        interpolated in blocks, so the memory in use does not
                        grow with the length of the replay.
+      - Dec.  9, 2026: The delay drift is reinserted as the exact inverse of
+                       est.m, which reads the recording at
+                       t - phi_hat(t)/(2*pi*fc): each sample is put at the
+                       instant it arrives, and the uniform grid is read from
+                       there.  The drift used to be read at the time of the
+                       output sample, which is that inverse only to first
+                       order in the Doppler.  phi_hat is now a resampling
+                       factor that changes with time, 1 - phi_hat'/(2*pi*fc),
+                       and the ramp 2*pi*fc*(1 - f)*t gives the output of
+                       f_resamp = f.
     """
 
     # Validate inputs
@@ -164,33 +175,15 @@ def replay(input, fs, array_index, channel, start=None):
     if "phi_hat" in channel:
         phi_hat = channel["phi_hat"]
         to_samples = fs_delay / (2 * np.pi * fc)
-        n_phi = phi_hat.shape[0]
-
-        # The drift that counts is the one at the time the signal arrives,
-        # lead samples before start, so lead is raised until it covers it.
-        def arrival(n):
-            row = phi_hat[int(min(max(start - n, 0), n_phi - 1)), :]
-            return float(np.max(row)) * to_samples
-
-        lead = int(np.ceil(arrival(0)))
-        while arrival(lead) > lead:
-            lead += 1
-
-        # The same holds at the end: the delay that counts is the one at the
-        # time the last sample arrives, inside the room, so the room is raised
-        # until it covers the largest delay within it.  The output already has
-        # one sample more than the convolution, so only whole samples of delay
-        # need room.
-        def room(b):
-            earliest = min(
-                _held(phi_hat, start - lead, T + L + b, receiver).min()
-                for receiver in array_index
-            )
-            return int(np.floor(lead - earliest * to_samples))
-
-        buffer = max(0, room(0))
-        while room(buffer) > buffer:
-            buffer = room(buffer)
+        # est reads the recording at t - phi_hat(t)/(2 pi fc), so sample n of
+        # the result arrives that much early, and the first and last ones
+        # bound it.
+        lead = int(np.ceil(float(np.max(phi_hat[start, :])) * to_samples))
+        last = min(
+            float(_held(phi_hat, start + ntc - 1, 1, receiver)[0])
+            for receiver in array_index
+        )
+        buffer = max(0, int(np.floor(lead - last * to_samples)))
     n_out = T + L + buffer
 
     # Convolution
@@ -212,19 +205,15 @@ def replay(input, fs, array_index, channel, start=None):
             # it is shifted up with starts there too, so that much phase comes
             # off.
             n_fs = -(-lead * frac.denominator // frac.numerator)
-            phase = _held(phi_hat, start, ntc, receiver) - 2 * np.pi * fc * n_fs / fs
+            phi_m = _held(phi_hat, start, ntc, receiver)
+            phase = phi_m - 2 * np.pi * fc * n_fs / fs
             output[:ntc, m] = conv * np.exp(1j * phase)
-            # Output sample n is lead samples before signal_time[n], so the
-            # drift is read that much earlier.  Outside phi_hat, hold its
-            # first or last value.
-            drift = (
-                _held(phi_hat, start - lead, n_out, receiver) / (2 * np.pi * fc)
-                - lead / fs_delay
-            )
-            # Disable extrapolation (fill out-of-domain samples with 0), matching
-            # interp1(..., 'spline', 0) in the MATLAB implementation.
-            interp = CubicSpline(signal_time, output[:, m], extrapolate=False)(
-                signal_time + drift
+            # Insert the drift: put each sample at the instant it arrives and
+            # read the uniform grid, which starts lead samples before start.
+            # Out-of-domain samples are 0, as interp1(..., 'spline', 0) gives.
+            arrive = signal_time[:ntc] - phi_m / (2 * np.pi * fc)
+            interp = CubicSpline(arrive, output[:ntc, m], extrapolate=False)(
+                signal_time - lead / fs_delay
             )
             output[:, m] = np.nan_to_num(interp, nan=0.0)
         elif "theta_hat" in channel:

@@ -658,7 +658,7 @@ def test_receding_terminal_burst():
     y = replay(x, 4000, [0], c, start=0)[:, 0]
     ref = replay(np.pad(x, (0, 400)), 4000, [0], c, start=0)
     peak = np.argmax(np.abs(hilbert(y))) / 4000
-    assert abs(peak - 0.89 / (1 - rate)) < 0.003
+    assert abs(peak - 0.89 * (1 + rate)) < 0.003
     assert abs(np.sum(y**2) / np.sum(ref**2) - 1) < 0.01
 
 
@@ -870,7 +870,11 @@ def test_matches_the_format_equations(tracking, motion):
         s = np.arange(-margin, y.size + margin + 1) / fs
         shifted = s
         if tracking == "phi_hat":
-            shifted = s - drift_of(motion, rate, t_start + s)
+            # What was sent at `shifted` arrives at shifted + drift: solve
+            # shifted + drift(t_start + shifted) = s.  Each pass brings it
+            # more than 100 times closer.
+            for _ in range(5):
+                shifted = s - drift_of(motion, rate, t_start + shifted)
         expected = np.real(
             gain(t_start + shifted)
             * u(shifted - L // 2 / fs_delay)
@@ -937,7 +941,9 @@ def test_phase_follows_the_format_equations(tracking, motion):
     s = np.arange(-margin, y.size + margin + 1) / fs
     shifted = s
     if tracking == "phi_hat":
-        shifted = s - drift_of(motion, rate, t_start + s)
+        # What was sent at `shifted` arrives at shifted + drift.
+        for _ in range(5):
+            shifted = s - drift_of(motion, rate, t_start + shifted)
     expected = (
         gain(t_start + shifted)
         * u(shifted - tau0)
@@ -953,6 +959,41 @@ def test_phase_follows_the_format_equations(tracking, motion):
     assert flat.sum() > 1.5 * fs, "the tone at full amplitude is not in the output"
     worst = np.abs(turn[flat]).max()
     assert worst < 1e-3, f"{tracking}, {motion}: the phase is {worst * 1e3:.2f} mrad off"
+
+
+@pytest.mark.parametrize("f", [1.01, 0.99])
+def test_phi_hat_ramp_equals_f_resamp(f):
+    """A ramp of phi_hat gives the output of f_resamp.
+
+    phi_hat is a resampling factor that changes with time: est.m reads the
+    recording at t - phi_hat(t) / (2 pi fc), so at each instant it resamples
+    by 1 - phi_hat'(t) / (2 pi fc).  The ramp phi_hat = 2 pi fc (1 - f) t is
+    then the constant factor f, and must give the output of f_resamp = f.
+
+    A 2 s sweep over 3 kHz goes through three taps, from the start of the
+    record, where the ramp is zero, at 15 m/s in each direction.  The two
+    outputs differ by 0.15 %, the spline against the filter of the
+    resampling.  With the drift read at the time of the output sample, they
+    differ by 26 % or more.
+    """
+    fs, fc, fs_delay, L = 48e3, 12e3, 10e3, 64
+    channel = drift_channel(fc, fs_delay, 100, L, 0)
+    t = np.arange(channel.pop("phi_hat").shape[0]) / fs_delay
+    taps = np.zeros(L, dtype=complex)
+    taps[[7, 20, 39]] = [1, -0.5, 0.3j]
+    channel["h_hat"]["real"][:, 0, :] = taps.real
+    channel["h_hat"]["imag"][:, 0, :] = taps.imag
+    s = np.arange(int(2 * fs)) / fs
+    x = np.cos(2 * np.pi * ((fc - 1500) * s + 750 * s**2)) * sg.windows.hann(s.size)
+
+    bulk = dict(channel, f_resamp=np.array([[f]]))
+    expected = replay(x, fs, [0], bulk, start=0)[:, 0]
+    ramp = dict(channel, phi_hat=(2 * np.pi * fc * (1 - f) * t)[:, None])
+    y = replay(x, fs, [0], ramp, start=0)[:, 0]
+
+    n = min(y.size, expected.size)
+    error = np.linalg.norm(y[:n] - expected[:n]) / np.linalg.norm(expected)
+    assert error < 5e-3, f"f = {f:g}: the ramp of phi_hat is {error:.1e} from f_resamp"
 
 
 @pytest.mark.parametrize("start", [0, int(15 * 8e3)], ids=["early", "late"])
