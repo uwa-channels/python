@@ -89,59 +89,44 @@ def replay(input, fs, array_index, channel, start=None):
 
     Revision history:
       - Apr.  1, 2025: Initial release.
-      - Feb. 27, 2026: Fixed delay insertion for theta_hat vs phi_hat.
-      - Jul.  7, 2026: Removed output normalization; power is now carried by
-                       the CIR coefficients h_hat.
-      - Oct. 27, 2026: The delay drift is reinserted relative to the starting
-                       sample.  phi_hat accumulates over the whole record, and
-                       its absolute value, up to hundreds of samples, shifted a
-                       late replay so far that the end of the signal was cut
-                       off.  The output gets extra samples sized to the
-                       largest delay in the window, as in the MATLAB toolbox,
-                       so the two return the same length.
-      - Nov.  3, 2026: f_resamp may be a vector with one factor per
-                       hydrophone in the file, indexed by array_index; a
-                       scalar still applies to all of them.  Each column is
-                       resampled by its own factor and the shorter ones are
-                       zero-padded to the longest, as in the MATLAB toolbox.
-      - Dec.  2, 2026: phi_hat is reinserted as it is, and the output is a
-                       window on the result that starts a whole number of
-                       samples from `start`, where the hydrophone that leads
-                       arrives.  A replay from `start` now equals a replay
-                       from sample 0 of the input preceded by zeros.  The
-                       drift used to be taken relative to each hydrophone's
-                       own value at `start`, which shifted each by a different
-                       delay and lost the delay and phase between hydrophones.
-                       The room at the end of the output covers the delay at
-                       the time the last sample arrives.
-      - Dec.  6, 2026: The whole convolution must fit in the record: a
-                       `start` that does not allow it is an error, and a
-                       random one is drawn from those that do.  The last
-                       snapshot of h_hat is held through its interval.
-                       h_hat is read one hydrophone at a time and
-                       interpolated in blocks, so the memory in use does not
-                       grow with the length of the replay.
+      - May.  1, 2025: Replaced resample_poly with a cubic spline for the
+                       interpolation of h_hat along the time axis.
+      - May. 22, 2025: The inputs are checked as in the MATLAB toolbox.
+      - Feb. 13, 2026: Fixed the check of the input duration, which took the
+                       length of the record from the delay axis of h_hat.
+      - Feb. 27, 2026: Separated phi_hat (delay + phase) from theta_hat
+                       (phase only).  The phase is read from `start`, not
+                       from the first sample of the record.
+      - Mar. 10, 2026: The package uwa_replay is renamed uwa_channels.
+      - Jul.  7, 2026: Removed the normalization of the output to a fixed
+                       total power; h_hat sets the output power.  The
+                       passband output is twice the real part of the baseband
+                       one, which inverts the conversion of the input to
+                       baseband.
+      - Oct. 27, 2026: phi_hat is taken relative to its value at `start`, so
+                       a late replay is no longer cut off.  The output gets
+                       room at the end sized to the delay drift, so its length
+                       matches the MATLAB toolbox.
+      - Nov.  3, 2026: f_resamp may hold one factor per hydrophone in the
+                       file, indexed by array_index.
+      - Dec.  2, 2026: phi_hat is reinserted as it is, which keeps the delay
+                       and phase between hydrophones.  The output starts where
+                       the leading hydrophone arrives, a whole number of
+                       samples from `start`, so a replay from `start` equals a
+                       replay from sample 0 of the input preceded by zeros.
+      - Dec.  6, 2026: A `start` for which the convolution does not fit in
+                       the record is an error, and a random start is drawn
+                       from those that fit.  The last snapshot of h_hat is
+                       held through its interval.
       - Dec.  9, 2026: The delay drift is reinserted as the exact inverse of
-                       est.m, which reads the recording at
-                       t - phi_hat(t)/(2*pi*fc): each sample is put at the
-                       instant it arrives, and the uniform grid is read from
-                       there.  The drift used to be read at the time of the
-                       output sample, which is that inverse only to first
-                       order in the Doppler.  phi_hat is now a resampling
-                       factor that changes with time, 1 - phi_hat'/(2*pi*fc),
-                       and the ramp 2*pi*fc*(1 - f)*t gives the output of
-                       f_resamp = f.
-      - Dec. 10, 2026: f_resamp is applied as the ramp of phi_hat that it
-                       is, 2*pi*fc*(1 - f)*t on the clock of the record, in
-                       the same step as phi_hat, so the factor is exact, as
-                       in the MATLAB toolbox.  It used to be a resampling of
-                       the output by a ratio of integers, which MATLAB took
-                       from rat(f), f only to 1e-6, and Python from
-                       limit_denominator, so the two differed.  For
-                       f = 1.0000015 both gave 666668/666667, which MATLAB's
-                       resample refuses.  A replay from `start` now equals a
-                       replay from sample 0 preceded by zeros with f_resamp
-                       too, and every column has the same length.
+                       the estimation, which reads the recording at
+                       t - phi_hat(t)/(2*pi*fc).  It was that inverse only to
+                       first order in the Doppler.
+      - Dec. 10, 2026: f_resamp is applied as the ramp 2*pi*fc*(1 - f)*t of
+                       phi_hat, so the factor is exact and all columns have
+                       one length.  It used to resample the output by
+                       limit_denominator(f), which differed from MATLAB's
+                       rat(f).
     """
 
     # Validate inputs

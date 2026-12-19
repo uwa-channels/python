@@ -72,26 +72,27 @@ def unpack(fs, array_index, channel, buffer_left=None, buffer_right=None):
 
     Revision history:
       - Apr.  1, 2025: Initial release.
-      - Feb. 27, 2026: Fixed delay insertion for theta_hat vs phi_hat.
-      - Jun. 10, 2026: Removed global normalization; fixed spline extrapolation
-                       by clamping out-of-range values to zero; replaced
-                       resample with PchipInterpolator for phase and drift to
-                       eliminate FIR edge-effect ripples.
+      - Apr. 20, 2025: theta_hat is optional, for channels without phase
+                       tracking and for Watermark channels with f_resamp only.
+      - Feb. 27, 2026: Separated phi_hat (delay + phase) from theta_hat
+                       (phase only).
+      - Mar. 10, 2026: The package uwa_replay is renamed uwa_channels.
+      - Jun. 10, 2026: Removed the normalization of the output to a peak of 1.
+                       Taps that the drift moves off the delay axis are zero.
+                       The phase and the drift are interpolated with
+                       PchipInterpolator, not resample_poly, whose FIR filter
+                       rippled at the edges.
       - Oct. 27, 2026: phi_hat takes precedence over theta_hat when a channel
                        carries both, as in replay; their phases used to add.
-      - Nov.  3, 2026: f_resamp may be a vector with one factor per
-                       hydrophone in the file, indexed by array_index; each
-                       hydrophone gets its own phase ramp and delay drift.
-                       Added validate_inputs, which checks the channel
-                       version, fs, array_index, the buffers and f_resamp
-                       before unpacking, as in the MATLAB toolbox.
+      - Nov.  3, 2026: f_resamp may hold one factor per hydrophone in the
+                       file, indexed by array_index.  The inputs are checked
+                       as in the MATLAB toolbox.
       - Nov.  4, 2026: The buffers default to the room the delay drift needs,
                        instead of 0.1 each, and None asks for that default.
       - Dec.  9, 2026: The time axis of the output is the clock of the
-                       receiver.  phi_hat, theta_hat and h_hat were read at
-                       the time of the output snapshot, which is their own
-                       clock only to first order in the Doppler factor, so a
-                       ramp of phi_hat did not unpack as f_resamp does.
+                       receiver.  h_hat and the phase were read at the time of
+                       the output snapshot, which is their own clock only to
+                       first order in the Doppler.
     """
 
     array_index = np.atleast_1d(array_index)

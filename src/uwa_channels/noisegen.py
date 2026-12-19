@@ -61,18 +61,22 @@ def noisegen(input_shape, fs, array_index=(0,), noise=None):
     Revision history
     ----------------
       - Apr.  1, 2025: Initial release.
-      - Feb. 27, 2026: Fixed spectrum mirror and np.astype usage.
+      - May.  5, 2025: Removed the normalization of the output noise power.
+                       The pink noise is white noise through an FIR filter
+                       of -17 dB per decade.
+      - Feb. 27, 2026: Fixed the mirrored half of the pink noise spectrum.
       - Mar.  9, 2026: Unified noise dict.  Removed Cholesky path.
-      - Jul.  8, 2026: Vectorized pink noise generation; the per-channel
-                       convolution loop is replaced by a single FFT
-                       convolution across all channels.  Output is unchanged.
-      - Oct. 26, 2026: Corrected the description of the beta normalization:
-                       the powers of all M channels sum to M but differ
-                       between channels.  The pink noise has unit power on
-                       every channel.
-      - Dec.  6, 2026: beta read with h5py is transposed whatever its shape;
-                       a file with as many coefficients as hydrophones was
-                       left with its axes reversed.  A negative array_index
+      - Mar. 10, 2026: The package uwa_replay is renamed uwa_channels.
+      - May. 29, 2026: The pink noise has unit power on each element.
+      - May. 30, 2026: input_shape[1] must equal len(array_index).
+      - Jun. 19, 2026: The power of the mixed noise is set by beta alone.  The
+                       driver has unit (pseudo-)power, and rms_power and the
+                       band-pass filter are no longer applied.
+      - Sep. 15, 2026: Fixed beta read with h5py, whose first two axes were
+                       swapped, which transposed the mixing.
+      - Dec.  6, 2026: beta read with h5py is transposed for all shapes; a
+                       file with as many coefficients as hydrophones was left
+                       with its axes reversed.  A negative array_index
                        is an error.
     """
 
