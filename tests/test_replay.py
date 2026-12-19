@@ -665,8 +665,8 @@ def test_receding_terminal_burst():
 def test_output_length():
     """The output is T + L samples at fs_delay, plus room for the drift.
 
-    T is the input length at fs_delay and L the number of taps.  With phi_hat,
-    the output also holds the whole samples of delay the drift reaches in the
+    T is the input length at fs_delay and L the number of taps.  With phi_hat
+    or f_resamp, the output also holds the whole samples of delay the drift reaches in the
     output window, counted from the start of that window.  The MATLAB toolbox
     returns the same length.
 
@@ -675,7 +675,8 @@ def test_output_length():
     the arrival is r * start = 2.5 samples late here, so the window starts 2
     samples late, and the delay at its end is r * (start + 1 + T + L) samples,
     2 of which the window has already taken.  A shrinking delay needs no room,
-    and neither do theta_hat and no tracking.
+    and neither do theta_hat and no tracking.  f_resamp = 1 + r is the same
+    growing delay.
     """
     fs, fc, fs_delay, L, start = 96e3, 13e3, 8e3, 64, 1250
     x = np.random.randn(int(0.5 * fs))
@@ -703,6 +704,12 @@ def test_output_length():
     assert (
         replay(x, fs, [0], channel, start=start).shape[0] == (T + L) * up
     ), "no tracking"
+
+    channel["f_resamp"] = np.array([[1 + rate]])
+    n = replay(x, fs, [0], channel, start=start).shape[0]
+    assert (
+        n == (T + L + int(np.floor(rate * (start + 1 + T + L) - 2))) * up
+    ), "f_resamp, growing delay"
 
 
 def test_start_equals_leading_zeros():
@@ -958,7 +965,9 @@ def test_phase_follows_the_format_equations(tracking, motion):
     flat = (u(at - 0.1) == 1) & (u(at + 0.1) == 1)
     assert flat.sum() > 1.5 * fs, "the tone at full amplitude is not in the output"
     worst = np.abs(turn[flat]).max()
-    assert worst < 1e-3, f"{tracking}, {motion}: the phase is {worst * 1e3:.2f} mrad off"
+    assert (
+        worst < 1e-3
+    ), f"{tracking}, {motion}: the phase is {worst * 1e3:.2f} mrad off"
 
 
 @pytest.mark.parametrize("f", [1.01, 0.99])
@@ -968,13 +977,14 @@ def test_phi_hat_ramp_equals_f_resamp(f):
     phi_hat is a resampling factor that changes with time: est.m reads the
     recording at t - phi_hat(t) / (2 pi fc), so at each instant it resamples
     by 1 - phi_hat'(t) / (2 pi fc).  The ramp phi_hat = 2 pi fc (1 - f) t is
-    then the constant factor f, and must give the output of f_resamp = f.
+    then the constant factor f, and replay applies f_resamp = f as that ramp,
+    so the two outputs are the same from any start.
 
-    A 2 s sweep over 3 kHz goes through three taps, from the start of the
-    record, where the ramp is zero, at 15 m/s in each direction.  The two
-    outputs differ by 0.15 %, the spline against the filter of the
-    resampling.  With the drift read at the time of the output sample, they
-    differ by 26 % or more.
+    The reference for f_resamp is the output without it, resampled by f with
+    resample_poly, alone and after a theta_hat and a phi_hat that wobble.  A
+    2 s sweep over 3 kHz goes through three taps, from the start of the
+    record, at 15 m/s in each direction.  The outputs differ from the
+    reference by 0.15 %, the spline against the filter of the resampling.
     """
     fs, fc, fs_delay, L = 48e3, 12e3, 10e3, 64
     channel = drift_channel(fc, fs_delay, 100, L, 0)
@@ -985,15 +995,119 @@ def test_phi_hat_ramp_equals_f_resamp(f):
     channel["h_hat"]["imag"][:, 0, :] = taps.imag
     s = np.arange(int(2 * fs)) / fs
     x = np.cos(2 * np.pi * ((fc - 1500) * s + 750 * s**2)) * sg.windows.hann(s.size)
+    wobble = (2 * np.pi * fc * 2e-4 * np.sin(2 * np.pi * t / 1.5))[:, None]
+    ratio = Fraction(f).limit_denominator(1000)
+
+    bases = {
+        "no tracking": channel,
+        "theta_hat": dict(channel, theta_hat=wobble),
+        "phi_hat": dict(channel, phi_hat=wobble),
+    }
+    for name, base in bases.items():
+        bulk = dict(base, f_resamp=np.array([[f]]))
+        y = replay(x, fs, [0], bulk, start=0)[:, 0]
+        expected = sg.resample_poly(
+            replay(x, fs, [0], base, start=0)[:, 0], ratio.numerator, ratio.denominator
+        )
+        n = min(y.size, expected.size)
+        error = np.linalg.norm(y[:n] - expected[:n]) / np.linalg.norm(expected)
+        assert error < 5e-3, f"f = {f:g}, {name}: f_resamp is {error:.1e} from f"
 
     bulk = dict(channel, f_resamp=np.array([[f]]))
-    expected = replay(x, fs, [0], bulk, start=0)[:, 0]
     ramp = dict(channel, phi_hat=(2 * np.pi * fc * (1 - f) * t)[:, None])
-    y = replay(x, fs, [0], ramp, start=0)[:, 0]
+    for start in (0, 699):
+        np.testing.assert_allclose(
+            replay(x, fs, [0], ramp, start=start),
+            replay(x, fs, [0], bulk, start=start),
+            atol=1e-9,
+            err_msg=f"f = {f:g}, start = {start}: the ramp of phi_hat",
+        )
 
-    n = min(y.size, expected.size)
-    error = np.linalg.norm(y[:n] - expected[:n]) / np.linalg.norm(expected)
-    assert error < 5e-3, f"f = {f:g}: the ramp of phi_hat is {error:.1e} from f_resamp"
+
+def test_f_resamp_is_exact():
+    """f_resamp stretches the output by its exact factor.
+
+    f_resamp = f stretches the output by f from the start of the record: what
+    the file holds at s arrives at f * s.  Through a single tap the output is
+    then the input read at t / f.  The factor here is no ratio of small
+    numbers, and the sweep is 25 s into the record.  MATLAB's rat(f) is
+    801/800, which its output was resampled by before Dec. 10, 2026: that put
+    the sweep 20 us late, a quarter of a cycle of the carrier, and the error
+    was above 100 %.
+    """
+    fs, fc, fs_delay, fs_time, L, n_time = 48e3, 12e3, 10e3, 20.0, 8, 600
+    taps = np.zeros((L, 1), dtype=complex)
+    taps[0, 0] = 1
+    channel = static_array_channel(taps, fs_delay, fs_time, fc, n_time, L)
+    f = 1 + 1 / 800.5
+    channel["f_resamp"] = np.array([[f]])
+
+    def sweep(s):
+        tone = np.cos(2 * np.pi * ((fc - 1500) * s + 750 * s**2))
+        return ((s > 0) & (s < 2)) * np.sin(np.pi * s / 2) ** 2 * tone
+
+    y = replay(sweep(np.arange(int(28 * fs)) / fs - 25), fs, [0], channel, start=0)
+    expected = sweep(np.arange(y.shape[0]) / fs / f - 25)
+    error = np.linalg.norm(y[:, 0] - expected) / np.linalg.norm(expected)
+    assert error < 5e-3, f"f_resamp is {error:.1e} from its exact factor"
+
+
+@pytest.mark.parametrize(
+    "v0, a",
+    [(10, 3), (10, -3), (-10, 3), (-10, -3)],
+    ids=["away-faster", "away-slower", "closer-slower", "closer-faster"],
+)
+def test_signed_speed_and_acceleration(v0, a):
+    """The output is the input read where it arrives, for all signs of motion.
+
+    A source moves away from the receiver at v0 + a (t - t0) m/s, so its delay
+    is tau(s), and what the file holds at s arrives at f (s + tau(s)) with
+    f_resamp = f.  Through a single tap the output is then the input read at
+    the inverse of that instant.  The replay starts t0 = 4 s into the record,
+    where phi_hat is -427 to +427 samples, and the output must hold the whole
+    packet, also when phi_hat is negative and the delay grows.  The factors
+    are none, 1.0000015, 0.9999915 and 1 / 1.0007.  limit_denominator gives
+    666668/666667 and 117646/117647 for the two near 1, which the output was
+    resampled by before Dec. 10, 2026.
+    """
+    fs, fc, fs_delay, fs_time, L, n_time, t0 = 48e3, 12e3, 10e3, 20.0, 8, 140, 4
+    taps = np.zeros((L, 1), dtype=complex)
+    taps[0, 0] = 1
+    channel = static_array_channel(taps, fs_delay, fs_time, fc, n_time, L)
+    t = np.arange(int(n_time * fs_delay / fs_time)) / fs_delay
+
+    def tau(s):
+        return (v0 * s + a * ((s - t0) ** 2 - t0**2) / 2) / C
+
+    def sweep(w):
+        tone = np.cos(2 * np.pi * ((fc - 1500) * w + 750 * w**2))
+        return ((w > 0) & (w < 2)) * np.sin(np.pi * w / 2) ** 2 * tone
+
+    channel["phi_hat"] = (-2 * np.pi * fc * tau(t))[:, None]
+    x = sweep(np.arange(int(2 * fs)) / fs)
+    start = int(t0 * fs_delay)
+    ratio = Fraction(fs_delay / fs).limit_denominator()
+
+    for f in (1, 1.0000015, 0.9999915, 1 / 1.0007):
+        bulk = dict(channel)
+        if f != 1:
+            bulk["f_resamp"] = np.array([[f]])
+        y = replay(x, fs, [0], bulk, start=start)[:, 0]
+
+        # The output starts where the packet arrives, rounded up to a whole
+        # sample of fs_delay and then of fs.
+        lead = int(np.ceil((t0 - f * (t0 + tau(t0))) * fs_delay))
+        n_fs = -(-lead * ratio.denominator // ratio.numerator)
+        u = t0 + (np.arange(y.size) - n_fs) / fs
+        # Solve f (s + tau(s)) = u for w = s - t0.
+        qa, qb, qc = a / (2 * C), 1 + v0 / C, t0 + tau(t0) - u / f
+        expected = sweep(-2 * qc / (qb + np.sqrt(qb**2 - 4 * qa * qc)))
+
+        label = f"v0 = {v0:+d} m/s, a = {a:+d} m/s^2, f = {f:.10g}"
+        error = np.linalg.norm(y - expected) / np.linalg.norm(expected)
+        assert error < 5e-3, f"{label}: the output is {error:.1e} from the arrival"
+        assert u[0] <= f * (t0 + tau(t0)), f"{label}: the output starts late"
+        assert u[-1] > f * (t0 + 2 + tau(t0 + 2)), f"{label}: the end is cut off"
 
 
 @pytest.mark.parametrize("start", [0, int(15 * 8e3)], ids=["early", "late"])
@@ -1203,9 +1317,11 @@ def test_vector_f_resamp():
 
     f_resamp may hold one factor per hydrophone.  Column k must then equal a
     replay through hydrophone array_index[k] alone with its factor as a
-    scalar, zero-padded to the longest column.  A vector of equal factors must
-    give the same output as the scalar, and array_index must pick the factors
-    of the hydrophones it selects, in its order.
+    scalar.  The output starts where the hydrophone that leads in the file
+    arrives, so the replay alone starts a whole number of samples later, and
+    the column is compared from there.  A vector of equal factors must give
+    the same output as the scalar, and array_index must pick the factors of
+    the hydrophones it selects, in its order.
     """
     fs, fc, fs_delay, fs_time, L, n_time, M = 48e3, 12e3, 10e3, 20.0, 64, 100, 3
     taps = np.zeros((L, M), dtype=complex)
@@ -1223,7 +1339,6 @@ def test_vector_f_resamp():
 
     for array_index in ([0, 1, 2], [2, 0]):
         r = replay(x, fs, array_index, channel, start=START)
-        lengths = []
         for k, m in enumerate(array_index):
             single = static_array_channel(
                 taps[:, [m]], fs_delay, fs_time, fc, n_time, L
@@ -1231,16 +1346,15 @@ def test_vector_f_resamp():
             single["phi_hat"] = channel["phi_hat"][:, [m]]
             single["f_resamp"] = np.array([[f_resamp[m]]])
             r_m = replay(x, fs, [0], single, start=START)[:, 0]
-            lengths.append(len(r_m))
-            err = np.max(np.abs(r[: len(r_m), k] - r_m)) / np.max(np.abs(r_m))
+            n = min(len(r_m), r.shape[0]) - 40
+            err = min(
+                np.max(np.abs(r[d : d + n, k] - r_m[:n])) for d in range(41)
+            ) / np.max(np.abs(r_m))
             assert err < 1e-10, (
                 f"column {k} (hydrophone {m}) of replay(..., {array_index}, ...) "
                 f"differs from hydrophone {m} replayed alone with f_resamp = "
                 f"{f_resamp[m]:.6f} (relative err = {err:.2e})"
             )
-            assert np.all(r[len(r_m) :, k] == 0), f"column {k} is not zero-padded"
-        assert r.shape[0] == max(lengths), "output is not as long as its longest column"
-        assert len(set(lengths)) > 1, "the factors are too close to change the lengths"
 
     # Equal factors as a row vector give the scalar result.
     channel["f_resamp"] = np.array([[f_resamp[0]]])
@@ -1262,12 +1376,11 @@ def test_vector_f_resamp_shared_cir():
     """Same CIR on every hydrophone, different f_resamp: each column stretches.
 
     Any difference between the outputs comes from f_resamp alone.  replay
-    resamples column m by f_resamp[m], which stretches it in time by that
-    factor: a column is f_resamp[m] times as long as without it, and two
-    events D seconds apart come out f_resamp[m] * D apart.  The input is two
-    short bursts at fc, 0.4 s apart.  The figure shows each whole column with
-    its end marked, and the second burst with where it falls without f_resamp
-    (dashed) and how far f_resamp moves it.
+    stretches column m in time by f_resamp[m]: two events D seconds apart come
+    out f_resamp[m] * D apart.  The input is two short bursts at fc, 0.4 s
+    apart.  The figure shows each whole column, and the second burst with
+    where it falls without f_resamp (dashed), D after the first, and how far
+    f_resamp moves it.
     """
     fs, fc, fs_delay, fs_time, L, n_time, M = 48e3, 12e3, 8e3, 20.0, 64, 100, 3
     taps = np.zeros(L, dtype=complex)
@@ -1284,7 +1397,7 @@ def test_vector_f_resamp_shared_cir():
     x[n1 + int(D * fs) : n1 + int(D * fs) + b] = burst
 
     r0 = replay(x, fs, [0], channel, start=START)[:, 0]
-    q0, len0 = burst_peaks(r0), len(r0)
+    q0 = burst_peaks(r0)
 
     excess = np.array([1e-2, -1e-2, -3e-2])  # 1 / f_resamp - 1
     f_resamp = 1 / (1 + excess)
@@ -1292,17 +1405,8 @@ def test_vector_f_resamp_shared_cir():
     r = replay(x, fs, np.arange(M), channel, start=START)
 
     fig, axes = plt.subplots(M, 2, figsize=(14, 8))
-    lengths = []
     for m in range(M):
-        single = static_array_channel(taps[:, None], fs_delay, fs_time, fc, n_time, L)
-        single["f_resamp"] = np.array([[f_resamp[m]]])
-        lengths.append(len(replay(x, fs, [0], single, start=START)))
-        q = burst_peaks(r[: lengths[m], m])
-
-        assert abs(lengths[m] - len0 * f_resamp[m]) < 2, (
-            f"hydrophone {m}: the column is {lengths[m]} samples long, not "
-            f"f_resamp * {len0} = {len0 * f_resamp[m]:.1f}"
-        )
+        q = burst_peaks(r[:, m])
         assert abs(np.diff(q)[0] - np.diff(q0)[0] * f_resamp[m]) < 2, (
             f"hydrophone {m}: the bursts are {np.diff(q)[0]} samples apart, not "
             f"f_resamp * {np.diff(q0)[0]} = {np.diff(q0)[0] * f_resamp[m]:.1f}"
@@ -1314,32 +1418,28 @@ def test_vector_f_resamp_shared_cir():
 
         ax = axes[m, 0]
         ax.plot(t, env, lw=0.8)
-        ax.axvline(lengths[m] / fs, color="r", lw=1.5)
-        ax.axvline(len0 / fs, color="0.5", ls="--", lw=1.5)
         ax.set_xlim(0, r.shape[0] / fs * 1.02)
         ax.set_ylim(0, 1.1)
         ax.set_ylabel("|r|")
         ax.grid(True)
-        ax.set_title(
-            f"Hydrophone {m}: f_resamp = 1/(1{excess[m]:+.0e}), "
-            f"length {lengths[m]} ({len0} without)"
-        )
+        ax.set_title(f"Hydrophone {m}: f_resamp = 1/(1{excess[m]:+.0e})")
 
         ax = axes[m, 1]
-        shift = (q[1] - q0[1]) / fs * 1e3
+        at0 = q[0] + np.diff(q0)[0]  # D after the first burst
+        shift = (q[1] - at0) / fs * 1e3
         ax.plot(t * 1e3, env, lw=0.8)
-        ax.axvline(q0[1] / fs * 1e3, color="0.5", ls="--", lw=1.5)
+        ax.axvline(at0 / fs * 1e3, color="0.5", ls="--", lw=1.5)
         ax.axvline(q[1] / fs * 1e3, color="r", lw=0.8)
-        ax.plot(np.array([q0[1], q[1]]) / fs * 1e3, [1.05, 1.05], "r-", lw=2)
+        ax.plot(np.array([at0, q[1]]) / fs * 1e3, [1.05, 1.05], "r-", lw=2)
         ax.text(
-            (q0[1] + q[1]) / 2 / fs * 1e3,
+            (at0 + q[1]) / 2 / fs * 1e3,
             0.85,
             f"{shift:+.2f} ms",
             color="r",
             ha="center",
             fontweight="bold",
         )
-        ax.set_xlim(q0[1] / fs * 1e3 - 8, q0[1] / fs * 1e3 + 20)
+        ax.set_xlim(at0 / fs * 1e3 - 8, at0 / fs * 1e3 + 20)
         ax.set_ylim(0, 1.15)
         ax.grid(True)
         ax.set_title(f"Second burst moves by {shift:+.2f} ms")
@@ -1352,9 +1452,6 @@ def test_vector_f_resamp_shared_cir():
     fig.tight_layout()
     plt.savefig("test_replay_vector_f_resamp.png", dpi=150)
     plt.close(fig)
-
-    assert len(set(lengths)) == M, "the columns should all have different lengths"
-    assert r.shape[0] == max(lengths), "output is not as long as its longest column"
 
 
 @pytest.mark.parametrize(

@@ -73,11 +73,11 @@ def replay(input, fs, array_index, channel, start=None):
         - "phi_hat" : ndarray, optional
             Phase estimates (delay tracking: phase + delay compensation).
         - "f_resamp" : float or ndarray, optional
-            Factor for additional passband resampling.  A scalar applies to
+            Factor that stretches the output in time.  A scalar applies to
             every hydrophone; a vector holds one factor per hydrophone in the
             file, in the order of the second axis of h_hat, and is indexed by
-            array_index.  Each output column is resampled by its own factor,
-            and the shorter columns are zero-padded to the longest.
+            array_index.  A factor f is applied as the ramp
+            2*pi*fc*(1 - f)*t of phi_hat, on the clock of the record.
 
     start : int, optional
         Starting index for signal propagation. If None, a random point is chosen.
@@ -131,6 +131,17 @@ def replay(input, fs, array_index, channel, start=None):
                        factor that changes with time, 1 - phi_hat'/(2*pi*fc),
                        and the ramp 2*pi*fc*(1 - f)*t gives the output of
                        f_resamp = f.
+      - Dec. 10, 2026: f_resamp is applied as the ramp of phi_hat that it
+                       is, 2*pi*fc*(1 - f)*t on the clock of the record, in
+                       the same step as phi_hat, so the factor is exact, as
+                       in the MATLAB toolbox.  It used to be a resampling of
+                       the output by a ratio of integers, which MATLAB took
+                       from rat(f), f only to 1e-6, and Python from
+                       limit_denominator, so the two differed.  For
+                       f = 1.0000015 both gave 666668/666667, which MATLAB's
+                       resample refuses.  A replay from `start` now equals a
+                       replay from sample 0 preceded by zeros with f_resamp
+                       too, and every column has the same length.
     """
 
     # Validate inputs
@@ -161,9 +172,26 @@ def replay(input, fs, array_index, channel, start=None):
     elif not isinstance(start, (int, np.integer)) or not 0 <= start <= last_start:
         raise ValueError(f"Start must be an integer from 0 to {last_start}.")
 
-    # Room for the delay drift.  phi_hat is reinserted as it is, so a replay
+    # The delay drift as a phase, from phi_hat and f_resamp together.  What
+    # the file holds at the instant s arrives at f_resamp * (s - phi_hat(s) /
+    # (2 pi fc)).  A factor f is therefore the ramp 2 pi fc (1 - f) s of
+    # phi_hat, and it scales the drift that phi_hat carries.
+    drifting = "phi_hat" in channel or "f_resamp" in channel
+    f_resamp = np.ones(_tap_shape(h_hat)[1])
+    if "f_resamp" in channel:
+        f_resamp = f_resamp * np.ravel(np.asarray(channel["f_resamp"], dtype=float))
+
+    def drift(first, count, receiver):
+        f = f_resamp[receiver]
+        phi = 0.0
+        if "phi_hat" in channel:
+            phi = _held(channel["phi_hat"], first, count, receiver)
+        ramp = 2 * np.pi * fc * (1 - f) * np.arange(first, first + count) / fs_delay
+        return ramp + f * phi
+
+    # Room for the delay drift.  The drift is reinserted as it is, so a replay
     # from sample `start` gives what a replay from sample 0 gives when the
-    # input is preceded by zeros.  phi_hat accumulates over the whole record,
+    # input is preceded by zeros.  The drift accumulates over the whole record,
     # and late in it the drift advances or delays the signal by up to hundreds
     # of samples, so the output is a window on that result.  It starts `lead`
     # samples before `start` (after it, when lead is negative), where the
@@ -172,17 +200,14 @@ def replay(input, fs, array_index, channel, start=None):
     # whole number, the same for every hydrophone.
     lead = 0
     buffer = 0
-    if "phi_hat" in channel:
-        phi_hat = channel["phi_hat"]
+    if drifting:
         to_samples = fs_delay / (2 * np.pi * fc)
-        # est reads the recording at t - phi_hat(t)/(2 pi fc), so sample n of
+        # est reads the recording at t - drift(t)/(2 pi fc), so sample n of
         # the result arrives that much early, and the first and last ones
         # bound it.
-        lead = int(np.ceil(float(np.max(phi_hat[start, :])) * to_samples))
-        last = min(
-            float(_held(phi_hat, start + ntc - 1, 1, receiver)[0])
-            for receiver in array_index
-        )
+        first = max(float(drift(start, 1, r)[0]) for r in range(len(f_resamp)))
+        last = min(float(drift(start + ntc - 1, 1, r)[0]) for r in array_index)
+        lead = int(np.ceil(first * to_samples))
         buffer = max(0, int(np.floor(lead - last * to_samples)))
     n_out = T + L + buffer
 
@@ -199,14 +224,17 @@ def replay(input, fs, array_index, channel, start=None):
 
     for m, receiver in enumerate(array_index):
         conv = _convolve_receiver(h_hat, receiver, channel_time, signal_time, bw)
-        if "phi_hat" in channel:
+        if drifting:
             # Delay tracking: phase + delay re-insertion.  The output starts
             # ceil(lead q / p) samples of fs before the input, and the carrier
             # it is shifted up with starts there too, so that much phase comes
-            # off.
+            # off.  Without phi_hat, theta_hat adds to the phase and not to
+            # the drift.
             n_fs = -(-lead * frac.denominator // frac.numerator)
-            phi_m = _held(phi_hat, start, ntc, receiver)
+            phi_m = drift(start, ntc, receiver)
             phase = phi_m - 2 * np.pi * fc * n_fs / fs
+            if "theta_hat" in channel and "phi_hat" not in channel:
+                phase = phase + channel["theta_hat"][start : start + ntc, receiver]
             output[:ntc, m] = conv * np.exp(1j * phase)
             # Insert the drift: put each sample at the instant it arrives and
             # read the uniform grid, which starts lead samples before start.
@@ -236,27 +264,6 @@ def replay(input, fs, array_index, channel, start=None):
     output = 2 * np.real(
         output * np.exp(2j * np.pi * fc * np.arange(len(output))[:, None] / fs)
     )
-
-    # Bulk resampling, one factor per hydrophone.  f_resamp holds one factor
-    # for every hydrophone in the file, or a single factor for all of them.
-    # The factors differ, so the columns come out with different lengths; the
-    # shorter ones are zero-padded to the longest.
-    if "f_resamp" in channel:
-        f_resamp = np.ravel(np.asarray(channel["f_resamp"], dtype=float))
-        if f_resamp.size > 1:
-            f_resamp = f_resamp[array_index]
-        f_resamp = np.broadcast_to(f_resamp, (M,))
-        columns = []
-        for m in range(M):
-            frac_resample = Fraction(float(f_resamp[m])).limit_denominator()
-            columns.append(
-                sg.resample_poly(
-                    output[:, m], frac_resample.numerator, frac_resample.denominator
-                )
-            )
-        output = np.zeros((max(len(c) for c in columns), M))
-        for m, column in enumerate(columns):
-            output[: len(column), m] = column
 
     return output
 

@@ -58,7 +58,7 @@ A structure with the following scalar fields:
 
 * If none of the three is present, no Doppler correction is applied.
 * `phi_hat` takes precedence over `theta_hat`: if `phi_hat` is present, it is used and `theta_hat` is ignored; if only `theta_hat` is present, it is used instead.
-* `f_resamp` (see [Optional fields](#optional-fields)) is applied independently of the two phase/delay fields, whether or not either of them is present.
+* `f_resamp` (see [Optional fields](#optional-fields)) applies whether or not either of them is present. `replay` and `unpack` combine it with `phi_hat` into one delay drift. With `theta_hat`, or with neither field, the ramp of `f_resamp` is the whole delay drift, and `theta_hat` changes only the phase.
 
 The estimation scripts save their one tracked phase as `phi_hat` with delay tracking and as `theta_hat` without, so a file normally carries only one of the two; `phi_hat` is the whole phase, which is why it wins.
 
@@ -122,7 +122,7 @@ The final impulse-response snapshot is held through the end of its nominal time 
 
 * **Type**: Scalar, or vector of size `[receiver, 1]` or `[1, receiver]` (double precision)
 * **Units**: Unitless resampling factor
-* **Description**: A time-invariant resampling factor applied to the output signal. A scalar applies to every receiver; a vector holds one factor per receiver, in the order of the receiver axis of `h_hat`, and is indexed by `array_index` like the columns of `phi_hat`. `replay` resamples each output column by its own factor and zero-pads the shorter columns to the longest. This is typically the inverse of a resampling operation applied to remove the nominal Doppler frequency offset before channel estimation. `replay` applies it after the time-varying convolution, by resampling the output. `unpack` instead converts it into a linear phase ramp $`(1/f_{\text{resamp}} - 1)\,2\pi f_c t`$, which it reinserts as both a phase and a delay drift, in the same way as `phi_hat`. What the file holds at the instant $`s`$ arrives at $`t = f_{\text{resamp}}\, s`$, or at $`f_{\text{resamp}}\,(s - \hat\varphi(s)/(2\pi f_c))`$ with delay tracking, so the snapshot of `unpack` at $`t`$ takes `h_hat`, `phi_hat` and `theta_hat` at that $`s`$.
+* **Description**: A time-invariant resampling factor applied to the output signal. A scalar applies to every receiver; a vector holds one factor per receiver, in the order of the receiver axis of `h_hat`, and is indexed by `array_index` like the columns of `phi_hat`. This is typically the inverse of a resampling operation applied to remove the nominal Doppler frequency offset before channel estimation. What the file holds at the instant $`s`$, counted from the start of the record, arrives at $`t = f_{\text{resamp}}\, s`$, or at $`f_{\text{resamp}}\,(s - \hat\varphi(s)/(2\pi f_c))`$ with delay tracking. The factor is therefore the ramp $`2\pi f_c\,(1 - f_{\text{resamp}})\,s`$ of `phi_hat`, and it scales the drift that `phi_hat` carries. `replay` reinserts it as that ramp, in the same step as `phi_hat` and with the same window on the output, so the factor is used as it is and not as a ratio of integers, and every output column has the same length. With `theta_hat` and no `phi_hat`, the ramp is the whole delay drift, and `theta_hat` adds to the phase only. `unpack` reinserts the same ramp, which is $`(1/f_{\text{resamp}} - 1)\,2\pi f_c t`$ on the clock of the receiver, as both a phase and a delay drift, so its snapshot at $`t`$ takes `h_hat`, `phi_hat` and `theta_hat` at that $`s`$.
 
 ### `meta`
 
